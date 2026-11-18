@@ -21,6 +21,7 @@ export type ReportFilters = {
   department?: string;
   requestType?: string;
   movementType?: string;
+  includeZero?: boolean;
 };
 
 export type ReportColumn = {
@@ -31,7 +32,7 @@ export type ReportColumn = {
 export const reportDefinitions: Record<ReportKey, { title: string; description: string; columns: ReportColumn[] }> = {
   'stock-inventory': {
     title: 'Stock Inventory Report',
-    description: 'Current on-hand inventory, with the date this report was generated.',
+    description: 'Current on-hand inventory by warehouse. Zero-quantity rows are hidden unless included.',
     columns: [
       { key: 'itemCode', label: 'Item Code' },
       { key: 'name', label: 'Name' },

@@ -2,6 +2,7 @@
 
 import { requirePermission } from '@/lib/rbac-server';
 import type { ReportFilters, ReportKey, ReportRow } from '@/lib/reports';
+import { displaySubLocation } from '@/lib/stock-location';
 import { prisma } from '@/src/lib/prisma';
 import { Prisma, type Warehouse } from '@prisma/client';
 
@@ -70,33 +71,36 @@ export async function getReportData(
     case 'low-stock': {
       if (report === 'stock-inventory') {
         const reportDate = new Date().toISOString().slice(0, 10);
-        const locations: Warehouse[] = warehouse ? [warehouse] : ['FARM', 'ENGINEERING'];
-        const sourcePageSize = Math.max(1, Math.floor(PAGE_SIZE / locations.length));
-        const [items, totalItems] = await Promise.all([
-          prisma.item.findMany({
-            include: { stocks: { where: warehouse ? { warehouse } : undefined } },
-            orderBy: [{ name: 'asc' }, { id: 'asc' }],
-            skip: Math.floor((page - 1) * PAGE_SIZE / locations.length),
-            take: sourcePageSize,
+        if (filters.includeZero !== undefined && typeof filters.includeZero !== 'boolean') {
+          throw new Error('Include zero quantity must be enabled or disabled.');
+        }
+        const stockWhere: Prisma.WarehouseStockWhereInput = {
+          ...(warehouse ? { warehouse } : {}),
+          ...(filters.includeZero ? {} : { quantity: { not: 0 } }),
+        };
+        const [stocks, totalStocks] = await Promise.all([
+          prisma.warehouseStock.findMany({
+            where: stockWhere,
+            include: { item: true },
+            orderBy: [{ item: { name: 'asc' } }, { warehouse: 'asc' }, { id: 'asc' }],
+            skip,
+            take: PAGE_SIZE,
           }),
-          prisma.item.count(),
+          prisma.warehouseStock.count({ where: stockWhere }),
         ]);
         return {
-          rows: items.flatMap(item => locations.map(location => {
-            const stock = item.stocks.find(value => value.warehouse === location);
-            return {
-              itemCode: item.code,
-              name: item.name,
-              category: item.category,
-              quantity: stock ? n(stock.quantity) : 0,
-              unit: item.unit,
-              reorderLevel: stock ? n(stock.minStockLevel) : 0,
-              warehouse: location === 'FARM' ? 'Farm Warehouse' : 'Engineering Warehouse',
-              location: stock?.subLocation || 'Unspecified',
-            };
+          rows: stocks.map(stock => ({
+            itemCode: stock.item.code,
+            name: stock.item.name,
+            category: stock.item.category,
+            quantity: n(stock.quantity),
+            unit: stock.item.unit,
+            reorderLevel: n(stock.minStockLevel),
+            warehouse: stock.warehouse === 'FARM' ? 'Farm Warehouse' : 'Engineering Warehouse',
+            location: displaySubLocation(stock),
           })),
           departments,
-          totalRows: totalItems * locations.length,
+          totalRows: totalStocks,
           reportDate,
         };
       }

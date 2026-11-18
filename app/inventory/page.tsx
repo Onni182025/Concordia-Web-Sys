@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { z } from 'zod';
-import { BarChart3, Boxes, Eye, LineChart as LineChartIcon, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
+import { BarChart3, Boxes, Eye, Filter, LineChart as LineChartIcon, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
 import { CartesianGrid, Line, LineChart, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis, Cell } from 'recharts';
 import type { Item, Role, StockMovement, Warehouse, WarehouseStock } from '@/lib/erp-types';
 import { bulkCreateInventoryItems, deleteInventoryItem, getInventoryData, getInventoryListPage, getItemMovementHistory, restockInventory, saveInventoryItem } from '@/app/actions/erp-actions';
@@ -10,6 +10,7 @@ import { useAuth } from '@/hooks/use-auth';
 import { toast } from '@/hooks/use-toast';
 import { cn } from '@/lib/utils';
 import { can, stockSubLocationsForRole, warehouseForRole } from '@/lib/rbac';
+import { displaySubLocation, warehouseLabel } from '@/lib/stock-location';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -18,6 +19,8 @@ import { Textarea } from '@/components/ui/textarea';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { Checkbox } from '@/components/ui/checkbox';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import StockTransferDialog from './stock-transfer-dialog';
 import { TablePagination } from '@/components/shared/table-pagination';
 
@@ -34,8 +37,24 @@ const itemSchema = z.object({
 
 type ItemForm = z.infer<typeof itemSchema>;
 type Modal = 'add' | 'edit' | 'view' | 'restock' | null;
+type InventoryRow = { item: Item; stock: WarehouseStock };
+type InventoryColumnKey = 'itemCode' | 'name' | 'category' | 'location' | 'subLocation' | 'quantity' | 'unit' | 'reorderLevel' | 'status';
+type InventoryColumn = { key: InventoryColumnKey; label: string; value: (row: InventoryRow) => string };
+
+const inventoryColumns: InventoryColumn[] = [
+  { key: 'itemCode', label: 'Item Code', value: row => row.item.code },
+  { key: 'name', label: 'Name', value: row => row.item.name },
+  { key: 'category', label: 'Category', value: row => row.item.category },
+  { key: 'location', label: 'Location', value: row => warehouseLabel(row.stock.warehouse) },
+  { key: 'subLocation', label: 'Sub-location', value: row => displaySubLocation(row.stock) },
+  { key: 'quantity', label: 'Quantity', value: row => String(row.stock.quantity) },
+  { key: 'unit', label: 'Unit', value: row => row.item.unit },
+  { key: 'reorderLevel', label: 'Reorder Level', value: row => String(row.stock.minStockLevel) },
+  { key: 'status', label: 'Status', value: row => row.stock.quantity <= row.stock.minStockLevel ? 'Low stock' : 'Healthy' },
+];
+
 const chartColors = ['#059669', '#2563eb', '#d97706', '#dc2626', '#7c3aed', '#0891b2'];
-const emptyForm: ItemForm = { name: '', code: '', category: '', quantity: 0, unit: 'pcs', reorderLevel: 0, location: 'ENGINEERING', subLocation: 'Eng. Warehouse' };
+const emptyForm: ItemForm = { name: '', code: '', category: '', quantity: 0, unit: 'pcs', reorderLevel: 0, location: 'ENGINEERING', subLocation: '' };
 
 export default function InventoryPage() {
   const { user } = useAuth();
@@ -54,10 +73,11 @@ export default function InventoryPage() {
   const [historyPage, setHistoryPage] = useState(1);
   const [historyTotal, setHistoryTotal] = useState(0);
   const [form, setForm] = useState<ItemForm>(emptyForm);
-  const [restock, setRestock] = useState({ quantity: '', documentNumber: '', supplier: '', remarks: '' });
+  const [restock, setRestock] = useState({ quantity: '', documentNumber: '', supplier: '', remarks: '', location: 'ENGINEERING' as Warehouse, subLocation: 'Eng. Warehouse' });
   const [inventoryPageRows, setInventoryPageRows] = useState<Array<{ item: Item; stock: WarehouseStock }>>([]);
   const [listPage, setListPage] = useState(1);
   const [listTotal, setListTotal] = useState(0);
+  const [columnFilters, setColumnFilters] = useState<Partial<Record<InventoryColumnKey, string[]>>>({});
 
   const isAdmin = can(user?.role, 'inventory:manage', user?.permissions);
   const canViewInventory = can(user?.role, 'inventory:view', user?.permissions);
@@ -84,8 +104,52 @@ export default function InventoryPage() {
       .finally(() => setHistoryLoading(false));
   }, [historyPage, modal, selected, user?.id]);
 
-  const rows = useMemo(() => items.flatMap(item => stocks.filter(stock => stock.itemId === item.id && (visibleLocation === 'ALL' || stock.warehouse === visibleLocation)).map(stock => ({ item, stock }))), [items, stocks, visibleLocation]);
-  const filteredRows = inventoryPageRows;
+  const rows = useMemo(() => items.flatMap(item => stocks
+    .filter(stock => stock.itemId === item.id && (visibleLocation === 'ALL' || stock.warehouse === visibleLocation))
+    .filter(stock => !(stock.quantity === 0 && displaySubLocation(stock).toLocaleLowerCase() === 'unspecified'))
+    .map(stock => ({ item, stock }))), [items, stocks, visibleLocation]);
+  const filterOptions = useMemo(() => {
+    const distinctValues = (column: InventoryColumnKey) => {
+      const definition = inventoryColumns.find(value => value.key === column);
+      const values = Array.from(new Set(rows.map(row => definition?.value(row) || '')));
+      return values.sort((left, right) => column === 'quantity' || column === 'reorderLevel'
+        ? Number(left) - Number(right)
+        : left.localeCompare(right, undefined, { numeric: true, sensitivity: 'base' }));
+    };
+    return {
+      itemCode: distinctValues('itemCode'),
+      name: distinctValues('name'),
+      category: distinctValues('category'),
+      location: distinctValues('location'),
+      subLocation: distinctValues('subLocation'),
+      quantity: distinctValues('quantity'),
+      unit: distinctValues('unit'),
+      reorderLevel: distinctValues('reorderLevel'),
+      status: distinctValues('status'),
+    };
+  }, [rows]);
+  const updateColumnFilter = (key: InventoryColumnKey, values: string[]) => {
+    setColumnFilters(current => {
+      const next = { ...current };
+      if (values.length === 0) delete next[key];
+      else next[key] = values;
+      return next;
+    });
+  };
+  const filteredRows = useMemo(() => inventoryPageRows.filter(row =>
+    inventoryColumns.every(column => {
+      const selectedValues = columnFilters[column.key];
+      return !selectedValues?.length || selectedValues.includes(column.value(row));
+    }),
+  ), [columnFilters, inventoryPageRows]);
+  const activeColumnFilterCount = Object.values(columnFilters).filter(values => Boolean(values?.length)).length;
+  const hasActiveFilters = activeColumnFilterCount > 0 || Boolean(query) || (!restrictedLocation && location !== 'ALL');
+  const clearAllFilters = () => {
+    setColumnFilters({});
+    setQuery('');
+    if (!restrictedLocation) setLocation('ALL');
+    setListPage(1);
+  };
   const totalItems = rows.length;
   const lowStocks = rows.filter(row => row.stock.quantity <= row.stock.minStockLevel).length;
   const topItems = Object.values(rows.reduce<Record<string, { name: string; quantity: number }>>((acc, row) => { acc[row.item.id] = { name: row.item.name, quantity: (acc[row.item.id]?.quantity || 0) + row.stock.quantity }; return acc; }, {})).sort((a, b) => b.quantity - a.quantity).slice(0, 8);
@@ -94,14 +158,29 @@ export default function InventoryPage() {
   const openAdd = () => {
     const targetWarehouse = restrictedLocation || 'ENGINEERING';
     setSelected(null);
-    setForm({ ...emptyForm, location: targetWarehouse, subLocation: stockSubLocationsForRole(user?.role, targetWarehouse)[0] });
+    setForm({ ...emptyForm, location: targetWarehouse, subLocation: '' });
     setModal('add');
   };
   const openEdit = (item: Item, stock: WarehouseStock) => {
     setSelected(item);
     const subLocations = stockSubLocationsForRole(user?.role, stock.warehouse);
-    setForm({ name: item.name, code: item.code, category: item.category, quantity: stock.quantity, unit: item.unit, reorderLevel: stock.minStockLevel, location: stock.warehouse, subLocation: subLocations.includes(stock.subLocation) ? stock.subLocation : subLocations[0] });
+    const subLocation = displaySubLocation(stock);
+    setForm({ name: item.name, code: item.code, category: item.category, quantity: stock.quantity, unit: item.unit, reorderLevel: stock.minStockLevel, location: stock.warehouse, subLocation: subLocations.includes(subLocation) ? subLocation : subLocations[0] });
     setModal('edit');
+  };
+  const openRestock = (item: Item, stock: WarehouseStock) => {
+    const subLocations = stockSubLocationsForRole(user?.role, stock.warehouse);
+    const currentSubLocation = displaySubLocation(stock);
+    setSelected(item);
+    setRestock({
+      quantity: '',
+      documentNumber: '',
+      supplier: '',
+      remarks: '',
+      location: stock.warehouse,
+      subLocation: subLocations.includes(currentSubLocation) ? currentSubLocation : subLocations[0],
+    });
+    setModal('restock');
   };
   const openView = (item: Item) => {
     setSelected(item);
@@ -120,7 +199,7 @@ export default function InventoryPage() {
       if (!user) throw new Error('You must be signed in.');
       const item = await saveInventoryItem({ id: selected?.id, ...parsed.data, description: selected?.description || '', createdBy: user.name, userId: user.id });
       await refresh(); setModal(null);
-      toast({ title: selected ? 'Item updated' : 'Stock item added', description: `${item.name} is tracked at ${parsed.data.subLocation}.` });
+      toast({ title: selected ? 'Item updated' : 'Stock item added', description: `${item.name} is tracked at ${warehouseLabel(parsed.data.location)} · ${parsed.data.subLocation}.` });
     } catch (error) { toast({ title: 'Unable to save item', description: error instanceof Error ? error.message : 'Database operation failed.', variant: 'destructive' }); }
   };
 
@@ -128,7 +207,7 @@ export default function InventoryPage() {
     setBulkRows(current => current.map((row, rowIndex) => rowIndex !== index ? row : {
       ...row,
       [key]: key === 'quantity' || key === 'reorderLevel' ? Number(value) : value,
-      ...(key === 'location' ? { subLocation: stockSubLocationsForRole(user?.role, value as Warehouse)[0] } : {}),
+      ...(key === 'location' ? { subLocation: '' } : {}),
     }));
   };
 
@@ -168,12 +247,12 @@ export default function InventoryPage() {
     if (!selected) return;
     const quantity = Number(restock.quantity);
     if (!Number.isFinite(quantity) || quantity <= 0 || !restock.documentNumber.trim() || !restock.supplier.trim()) { toast({ title: 'Incomplete restock details', description: 'Enter a positive quantity, document number, and supplier.', variant: 'destructive' }); return; }
-    const targetWarehouse = visibleLocation === 'ALL' ? 'ENGINEERING' : visibleLocation;
+    const targetWarehouse = restock.location;
     try {
       if (!user) throw new Error('You must be signed in.');
-      const target = await restockInventory({ itemId: selected.id, warehouse: targetWarehouse, quantity, documentNumber: restock.documentNumber.trim(), supplier: restock.supplier.trim(), remarks: restock.remarks.trim(), createdBy: user.name, userId: user.id });
-      await refresh(); setRestock({ quantity: '', documentNumber: '', supplier: '', remarks: '' }); setModal(null);
-      toast({ title: 'Stock replenished', description: `${quantity} ${selected.unit} added to ${target.warehouse} Warehouse.` });
+      const target = await restockInventory({ itemId: selected.id, warehouse: targetWarehouse, subLocation: restock.subLocation, quantity, documentNumber: restock.documentNumber.trim(), supplier: restock.supplier.trim(), remarks: restock.remarks.trim(), createdBy: user.name, userId: user.id });
+      await refresh(); setRestock({ quantity: '', documentNumber: '', supplier: '', remarks: '', location: targetWarehouse, subLocation: restock.subLocation }); setModal(null);
+      toast({ title: 'Stock replenished', description: `${quantity} ${selected.unit} added to ${warehouseLabel(target.warehouse)} · ${displaySubLocation(target)}.` });
     } catch (error) { toast({ title: 'Unable to restock', description: error instanceof Error ? error.message : 'Database operation failed.', variant: 'destructive' }); }
   };
 
@@ -198,15 +277,73 @@ export default function InventoryPage() {
     toast({ title: 'Item deleted', description: `${item.name} was removed from inventory.` });
   };
   const totalIssuance = (itemId: string) => issuanceTotals[itemId] || 0;
+  const restockSubLocations = stockSubLocationsForRole(user?.role, restock.location);
 
   if (user && !canViewInventory) return <div className="rounded-xl border border-amber-200 bg-amber-50 p-6 text-amber-900"><h1 className="text-xl font-bold">Access Restricted</h1><p className="mt-2 text-sm">Your role does not have permission to view inventory.</p></div>;
 
   return <div className="space-y-6 pb-10">
-    <div className="flex flex-col gap-4 md:flex-row md:items-end md:justify-between"><div><p className="text-sm font-semibold uppercase tracking-widest text-emerald-600">Warehouse control</p><h1 className="text-3xl font-bold tracking-tight text-neutral-900">Inventory Management</h1><p className="mt-1 text-sm text-neutral-500">Separate, auditable stock for Farm and Engineering warehouses.</p></div><div className="flex flex-wrap gap-3">{user && can(user.role, 'inventory:transfer', user.permissions) && <StockTransferDialog items={items} stocks={stocks} performedBy={user.name} userId={user.id} restrictedSource={restrictedLocation} onSuccess={refresh} />}{isAdmin && <><Button onClick={openAdd} className="bg-emerald-600 text-white hover:bg-emerald-700"><Plus className="mr-2 h-4 w-4" />Add New Stock Item</Button><Button variant="outline" onClick={() => { const warehouse = restrictedLocation || 'ENGINEERING'; setBulkRows([{ ...emptyForm, location: warehouse, subLocation: stockSubLocationsForRole(user?.role, warehouse)[0] }]); setBulkOpen(true); }}>Bulk Add Stock Items</Button></>}</div></div>
+    <div className="flex flex-col gap-4 md:flex-row md:items-end md:justify-between"><div><p className="text-sm font-semibold uppercase tracking-widest text-emerald-600">Warehouse control</p><h1 className="text-3xl font-bold tracking-tight text-neutral-900">Inventory Management</h1><p className="mt-1 text-sm text-neutral-500">Separate, auditable stock for Farm and Engineering warehouses.</p></div><div className="flex flex-wrap gap-3">{user && can(user.role, 'inventory:transfer', user.permissions) && <StockTransferDialog items={items} stocks={stocks} performedBy={user.name} userId={user.id} restrictedSource={restrictedLocation} onSuccess={refresh} />}{isAdmin && <><Button onClick={openAdd} className="bg-emerald-600 text-white hover:bg-emerald-700"><Plus className="mr-2 h-4 w-4" />Add New Stock Item</Button><Button variant="outline" onClick={() => { const warehouse = restrictedLocation || 'ENGINEERING'; setBulkRows([{ ...emptyForm, location: warehouse, subLocation: '' }]); setBulkOpen(true); }}>Bulk Add Stock Items</Button></>}</div></div>
     <div className="grid gap-4 md:grid-cols-2"><MetricCard title="Total Items" value={totalItems.toLocaleString()} icon={Boxes} /><MetricCard title="Low Stocks" value={lowStocks.toString()} icon={BarChart3} danger={lowStocks > 0} /></div>
     <div className="grid gap-4 xl:grid-cols-[1.5fr_1fr]"><Card><CardHeader><CardTitle className="flex items-center gap-2 text-base"><LineChartIcon className="h-4 w-4 text-emerald-600" />Top Items by Quantity</CardTitle></CardHeader><CardContent className="h-72"><ResponsiveContainer width="100%" height="100%"><LineChart data={topItems} margin={{ left: 8, right: 16, top: 8, bottom: 36 }}><CartesianGrid strokeDasharray="3 3" stroke="#e5e7eb" /><XAxis dataKey="name" angle={-25} textAnchor="end" height={60} tick={{ fontSize: 10 }} /><YAxis allowDecimals={false} tick={{ fontSize: 11 }} /><Tooltip /><Line type="monotone" dataKey="quantity" stroke="#059669" strokeWidth={3} dot={{ r: 4 }} /></LineChart></ResponsiveContainer></CardContent></Card><Card><CardHeader><CardTitle className="text-base">Units by Category</CardTitle></CardHeader><CardContent className="h-72"><ResponsiveContainer width="100%" height="100%"><PieChart><Pie data={categoryData} dataKey="value" nameKey="name" cx="50%" cy="50%" outerRadius={88} label>{categoryData.map((entry, index) => <Cell key={entry.name} fill={chartColors[index % chartColors.length]} />)}</Pie><Tooltip /></PieChart></ResponsiveContainer></CardContent></Card></div>
-    <div className="flex flex-col gap-3 rounded-xl border bg-white p-4 shadow-sm md:flex-row"><div className="flex flex-1 items-center gap-2"><Search className="h-4 w-4 text-neutral-400" /><Input value={query} onChange={event => { setQuery(event.target.value); setListPage(1); }} placeholder="Search by item name, code, or category" className="border-0 shadow-none focus-visible:ring-0" />{query && <Button type="button" variant="ghost" size="icon" aria-label="Clear item search" onClick={() => { setQuery(''); setListPage(1); }}><X className="h-4 w-4" /></Button>}</div><Select value={visibleLocation} onValueChange={value => { setLocation(value as Warehouse | 'ALL'); setListPage(1); }} disabled={Boolean(restrictedLocation)}><SelectTrigger className="w-full md:w-56"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="ALL">All Locations</SelectItem><SelectItem value="FARM">Farm Warehouse</SelectItem><SelectItem value="ENGINEERING">Engineering Warehouse</SelectItem></SelectContent></Select></div>
-    <Card><CardHeader><CardTitle className="text-base">Stock Items <span className="font-normal text-neutral-400">({listTotal.toLocaleString()} location records)</span></CardTitle></CardHeader><CardContent className="p-0"><Table><TableHeader><TableRow><TableHead>Item</TableHead><TableHead>Category</TableHead><TableHead>Location</TableHead><TableHead className="text-right">Quantity</TableHead><TableHead className="text-right">Reorder Level</TableHead><TableHead>Status</TableHead><TableHead className="text-right">Actions</TableHead></TableRow></TableHeader><TableBody>{filteredRows.length === 0 ? <TableRow><TableCell colSpan={7} className="py-10 text-center text-neutral-400">No stock items found.</TableCell></TableRow> : filteredRows.map(({ item, stock }) => <TableRow key={stock.id}><TableCell><p className="font-semibold text-neutral-900">{item.name}</p><p className="font-mono text-xs text-neutral-500">{item.code} · {item.unit}</p></TableCell><TableCell>{item.category}</TableCell><TableCell><Badge variant="outline" className={stock.warehouse === 'FARM' ? 'border-blue-200 bg-blue-50 text-blue-700' : 'border-emerald-200 bg-emerald-50 text-emerald-700'}>{stock.warehouse === 'FARM' ? 'Farm Warehouse' : 'Engineering Warehouse'} · {stock.subLocation || 'Unspecified'}</Badge></TableCell><TableCell className="text-right font-semibold">{stock.quantity} {item.unit}</TableCell><TableCell className="text-right text-neutral-500">{stock.minStockLevel} {item.unit}</TableCell><TableCell>{stock.quantity <= stock.minStockLevel ? <Badge className="bg-red-100 text-red-700">Low stock</Badge> : <Badge className="bg-emerald-100 text-emerald-700">Healthy</Badge>}</TableCell><TableCell><div className="flex justify-end gap-1"><Button variant="ghost" size="icon" title="View stock" onClick={() => openView(item)}><Eye className="h-4 w-4" /></Button>{isAdmin && <><Button variant="ghost" size="icon" title="Edit item" onClick={() => openEdit(item, stock)}><Pencil className="h-4 w-4" /></Button><Button variant="ghost" size="icon" title="Restock" onClick={() => { setSelected(item); setModal('restock'); }}><Plus className="h-4 w-4" /></Button><Button variant="ghost" size="icon" title="Delete item" onClick={() => deleteItem(item)}><Trash2 className="h-4 w-4 text-red-600" /></Button></>}</div></TableCell></TableRow>)}</TableBody></Table></CardContent><TablePagination page={listPage} pageSize={20} total={listTotal} onPageChange={setListPage} /></Card>
+    <div className="flex flex-col gap-3 rounded-xl border bg-white p-4 shadow-sm md:flex-row"><div className="flex flex-1 items-center gap-2"><Search className="h-4 w-4 text-neutral-400" /><Input value={query} onChange={event => { setQuery(event.target.value); setListPage(1); }} placeholder="Search item code, name, or category" className="border-0 shadow-none focus-visible:ring-0" />{query && <Button type="button" variant="ghost" size="icon" aria-label="Clear item search" onClick={() => { setQuery(''); setListPage(1); }}><X className="h-4 w-4" /></Button>}</div><Select value={visibleLocation} onValueChange={value => { setLocation(value as Warehouse | 'ALL'); setListPage(1); }} disabled={Boolean(restrictedLocation)}><SelectTrigger className="w-full md:w-56"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="ALL">All Locations</SelectItem><SelectItem value="FARM">Farm Warehouse</SelectItem><SelectItem value="ENGINEERING">Engineering Warehouse</SelectItem></SelectContent></Select></div>
+    <Card>
+      <CardHeader className="flex flex-row items-center justify-between gap-3">
+        <CardTitle className="text-base">Stock Items <span className="font-normal text-neutral-400">({listTotal.toLocaleString()} location records)</span></CardTitle>
+        <Button type="button" variant="outline" size="sm" onClick={clearAllFilters} disabled={!hasActiveFilters}>
+          <X className="mr-2 h-4 w-4" />Clear all filters
+        </Button>
+      </CardHeader>
+      <CardContent className="p-0">
+        <Table>
+          <TableHeader>
+            <TableRow>
+              {inventoryColumns.map(column => (
+                <TableHead key={column.key} className={column.key === 'quantity' || column.key === 'reorderLevel' ? 'text-right' : undefined}>
+                  <div className={`flex items-center gap-1 ${column.key === 'quantity' || column.key === 'reorderLevel' ? 'justify-end' : ''}`}>
+                    <span>{column.label}</span>
+                    <InventoryColumnFilter
+                      label={column.label}
+                      values={filterOptions[column.key]}
+                      selectedValues={columnFilters[column.key] || []}
+                      onChange={values => updateColumnFilter(column.key, values)}
+                    />
+                  </div>
+                </TableHead>
+              ))}
+              <TableHead className="text-right">Actions</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {filteredRows.length === 0 ? (
+              <TableRow><TableCell colSpan={10} className="py-10 text-center text-neutral-400">No stock items found.</TableCell></TableRow>
+            ) : filteredRows.map(({ item, stock }) => (
+              <TableRow key={stock.id}>
+                <TableCell className="font-mono text-sm">{item.code}</TableCell>
+                <TableCell className="font-semibold text-neutral-900">{item.name}</TableCell>
+                <TableCell>{item.category}</TableCell>
+                <TableCell><Badge variant="outline" className={stock.warehouse === 'FARM' ? 'border-blue-200 bg-blue-50 text-blue-700' : 'border-emerald-200 bg-emerald-50 text-emerald-700'}>{warehouseLabel(stock.warehouse)}</Badge></TableCell>
+                <TableCell><Badge variant="outline" className="border-emerald-200 bg-emerald-50 text-emerald-800">{displaySubLocation(stock)}</Badge></TableCell>
+                <TableCell className="text-right font-semibold">{stock.quantity}</TableCell>
+                <TableCell>{item.unit}</TableCell>
+                <TableCell className="text-right text-neutral-500">{stock.minStockLevel}</TableCell>
+                <TableCell>{stock.quantity <= stock.minStockLevel ? <Badge className="bg-red-100 text-red-700">Low stock</Badge> : <Badge className="bg-emerald-100 text-emerald-700">Healthy</Badge>}</TableCell>
+                <TableCell>
+                  <div className="flex justify-end gap-1">
+                    <Button variant="ghost" size="icon" title="View stock" onClick={() => openView(item)}><Eye className="h-4 w-4" /></Button>
+                    {isAdmin && <>
+                      <Button variant="ghost" size="icon" title="Edit item" onClick={() => openEdit(item, stock)}><Pencil className="h-4 w-4" /></Button>
+                      <Button variant="ghost" size="icon" title="Restock" onClick={() => openRestock(item, stock)}><Plus className="h-4 w-4" /></Button>
+                      <Button variant="ghost" size="icon" title="Delete item" onClick={() => deleteItem(item)}><Trash2 className="h-4 w-4 text-red-600" /></Button>
+                    </>}
+                  </div>
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      </CardContent>
+      <TablePagination page={listPage} pageSize={20} total={listTotal} onPageChange={setListPage} />
+    </Card>
     <Dialog open={modal === 'add' || modal === 'edit'} onOpenChange={open => !open && setModal(null)}><DialogContent><DialogHeader><DialogTitle>{modal === 'edit' ? 'Edit Stock Item' : 'Add New Stock Item'}</DialogTitle><DialogDescription>Maintain the item master and its warehouse balance.</DialogDescription></DialogHeader><ItemForm form={form} setForm={setForm} restrictedLocation={restrictedLocation} userRole={user?.role} onSubmit={saveItem} submitLabel={modal === 'edit' ? 'Save Changes' : 'Add Stock Item'} /></DialogContent></Dialog>
     <Dialog open={bulkOpen} onOpenChange={open => { if (!isBulkSaving) setBulkOpen(open); }}>
       <DialogContent className="max-h-[90vh] max-w-6xl overflow-y-auto">
@@ -224,23 +361,189 @@ export default function InventoryPage() {
               <Field label="Quantity *"><Input type="number" min="0" step="any" value={row.quantity} onChange={event => updateBulkRow(index, 'quantity', event.target.value)} /></Field>
               <Field label="Unit *"><Input value={row.unit} onChange={event => updateBulkRow(index, 'unit', event.target.value)} /></Field>
               <Field label="Reorder Level *"><Input type="number" min="0" step="any" value={row.reorderLevel} onChange={event => updateBulkRow(index, 'reorderLevel', event.target.value)} /></Field>
-              <Field label="Warehouse *"><Select value={row.location} onValueChange={value => updateBulkRow(index, 'location', value)} disabled={Boolean(restrictedLocation)}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent><SelectItem value="FARM">Farm Warehouse</SelectItem><SelectItem value="ENGINEERING">Engineering Warehouse</SelectItem></SelectContent></Select></Field>
+              <Field label="Location *"><Select value={row.location} onValueChange={value => updateBulkRow(index, 'location', value)} disabled={Boolean(restrictedLocation)}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent><SelectItem value="FARM">Farm Warehouse</SelectItem><SelectItem value="ENGINEERING">Engineering Warehouse</SelectItem></SelectContent></Select></Field>
               <div className="flex items-end gap-2"><Field label="Sub-location *"><Select value={row.subLocation} onValueChange={value => updateBulkRow(index, 'subLocation', value)}><SelectTrigger><SelectValue placeholder="Select sub-location" /></SelectTrigger><SelectContent>{subLocations.map(value => <SelectItem key={value} value={value}>{value}</SelectItem>)}</SelectContent></Select></Field><Button type="button" variant="ghost" size="icon" aria-label={`Remove row ${index + 1}`} disabled={bulkRows.length === 1} onClick={() => setBulkRows(current => current.filter((_, rowIndex) => rowIndex !== index))}><Trash2 className="h-4 w-4 text-red-600" /></Button></div>
             </div>;
           })}
           <div className="flex flex-wrap justify-between gap-2">
-            <Button type="button" variant="outline" disabled={bulkRows.length >= 100} onClick={() => { const warehouse = restrictedLocation || 'ENGINEERING'; setBulkRows(current => [...current, { ...emptyForm, location: warehouse, subLocation: stockSubLocationsForRole(user?.role, warehouse)[0] }]); }}><Plus className="mr-2 h-4 w-4" />Add Row</Button>
+            <Button type="button" variant="outline" disabled={bulkRows.length >= 100} onClick={() => { const warehouse = restrictedLocation || 'ENGINEERING'; setBulkRows(current => [...current, { ...emptyForm, location: warehouse, subLocation: '' }]); }}><Plus className="mr-2 h-4 w-4" />Add Row</Button>
             <DialogFooter><Button type="button" variant="outline" onClick={() => setBulkOpen(false)} disabled={isBulkSaving}>Cancel</Button><Button type="submit" className="bg-emerald-600 text-white hover:bg-emerald-700" disabled={isBulkSaving}>{isBulkSaving ? 'Saving…' : `Save ${bulkRows.length} Rows`}</Button></DialogFooter>
           </div>
         </form>
       </DialogContent>
     </Dialog>
-    <Dialog open={modal === 'restock'} onOpenChange={open => !open && setModal(null)}><DialogContent><DialogHeader><DialogTitle>Restock {selected?.name}</DialogTitle><DialogDescription>Record the source document and supplier for this stock addition.</DialogDescription></DialogHeader><form onSubmit={saveRestock} className="space-y-4"><Field label="Quantity to Add *"><Input type="number" min="0.01" step="any" value={restock.quantity} onChange={event => setRestock({ ...restock, quantity: event.target.value })} /></Field><Field label="Unit"><Input value={selected?.unit || ''} disabled /></Field><Field label="Reference / Document No. *"><Input value={restock.documentNumber} onChange={event => setRestock({ ...restock, documentNumber: event.target.value })} placeholder="DR-2026-0001" /></Field><Field label="Supplier *"><Input value={restock.supplier} onChange={event => setRestock({ ...restock, supplier: event.target.value })} /></Field><Field label="Remarks"><Textarea value={restock.remarks} onChange={event => setRestock({ ...restock, remarks: event.target.value })} /></Field><DialogFooter><Button type="submit" className="bg-emerald-600 text-white hover:bg-emerald-700">Record Restock</Button></DialogFooter></form></DialogContent></Dialog>
-    <Dialog open={modal === 'view'} onOpenChange={open => !open && setModal(null)}><DialogContent className="max-w-6xl"><DialogHeader><DialogTitle>Stock Details</DialogTitle><DialogDescription>Current stock summary and transaction history for this item.</DialogDescription></DialogHeader>{selected && <div className="space-y-6"><div className="grid grid-cols-2 gap-4 text-sm md:grid-cols-3"><Detail label="Item Name" value={selected.name} /><Detail label="Item Code" value={selected.code} /><Detail label="Category" value={selected.category} /><Detail label="Unit" value={selected.unit} /><Detail label="Total Issuance" value={`${totalIssuance(selected.id)} ${selected.unit}`} />{stocks.filter(stock => stock.itemId === selected.id).map(stock => <Detail key={stock.id} label={`${stock.warehouse === 'FARM' ? 'Farm' : 'Engineering'} Warehouse`} value={`${stock.quantity} ${selected.unit} (reorder at ${stock.minStockLevel})`} />)}</div><section className="space-y-3"><div><h3 className="font-semibold text-neutral-900">Transaction History</h3><p className="text-sm text-neutral-500">Latest stock transactions for {selected.code}.</p></div><div className="overflow-x-auto rounded-lg border"><Table><TableHeader><TableRow><TableHead>Date &amp; Time</TableHead><TableHead>Movement Type</TableHead><TableHead>Warehouse</TableHead><TableHead className="text-right">Quantity Change</TableHead><TableHead className="text-right">Quantity After</TableHead><TableHead>Reference</TableHead><TableHead>Performed By</TableHead><TableHead>Remarks</TableHead></TableRow></TableHeader><TableBody>{historyLoading ? <TableRow><TableCell colSpan={8} className="py-8 text-center text-neutral-500">Loading transactions…</TableCell></TableRow> : itemMovements.length === 0 ? <TableRow><TableCell colSpan={8} className="py-8 text-center text-neutral-500">No transactions yet</TableCell></TableRow> : itemMovements.map(move => <TableRow key={move.id}><TableCell className="whitespace-nowrap text-xs text-neutral-500">{new Date(move.createdAt).toLocaleString()}</TableCell><TableCell><Badge className={cn('border', move.type === 'RECEIVING' ? 'border-emerald-200 bg-emerald-100 text-emerald-800' : move.type === 'ISSUANCE' ? 'border-amber-200 bg-amber-100 text-amber-800' : move.type === 'TRANSFER' ? 'border-purple-200 bg-purple-100 text-purple-800' : move.type === 'RESTOCK' ? 'border-blue-200 bg-blue-100 text-blue-800' : 'border-neutral-200 bg-neutral-100 text-neutral-700')}>{move.type.replace(/_/g, ' ')}</Badge></TableCell><TableCell><Badge variant="outline" className={move.warehouse === 'FARM' ? 'border-blue-200 bg-blue-50 text-blue-700' : 'border-emerald-200 bg-emerald-50 text-emerald-700'}>{move.warehouse === 'FARM' ? 'Farm' : 'Engineering'}</Badge></TableCell><TableCell className={cn('text-right font-semibold', move.quantity >= 0 ? 'text-emerald-700' : 'text-red-600')}>{move.quantity >= 0 ? '+' : ''}{move.quantity} {selected.unit}</TableCell><TableCell className="text-right font-semibold">{move.quantityAfter} {selected.unit}</TableCell><TableCell><p className="text-xs text-neutral-500">{move.referenceType}</p><p className="font-medium">{move.documentNumber || move.referenceId || '-'}</p></TableCell><TableCell>{move.createdBy}</TableCell><TableCell className="max-w-48 text-sm text-neutral-600">{move.remarks || '—'}</TableCell></TableRow>)}</TableBody></Table></div><TablePagination page={historyPage} pageSize={5} total={historyTotal} onPageChange={setHistoryPage} /></section></div>}</DialogContent></Dialog>
+    <Dialog open={modal === 'restock'} onOpenChange={open => !open && setModal(null)}>
+      <DialogContent>
+        <DialogHeader><DialogTitle>Restock {selected?.name}</DialogTitle><DialogDescription>Record the source document and supplier for this stock addition.</DialogDescription></DialogHeader>
+        <form onSubmit={saveRestock} className="space-y-4">
+          <Field label="Location *">
+            <Select value={restock.location} onValueChange={value => {
+              const warehouse = value as Warehouse;
+              setRestock(current => ({ ...current, location: warehouse, subLocation: stockSubLocationsForRole(user?.role, warehouse)[0] }));
+            }} disabled={Boolean(restrictedLocation)}>
+              <SelectTrigger><SelectValue /></SelectTrigger>
+              <SelectContent><SelectItem value="FARM">Farm Warehouse</SelectItem><SelectItem value="ENGINEERING">Engineering Warehouse</SelectItem></SelectContent>
+            </Select>
+          </Field>
+          <Field label="Sub-location *">
+            <Select value={restock.subLocation} onValueChange={value => setRestock(current => ({ ...current, subLocation: value }))}>
+              <SelectTrigger><SelectValue placeholder="Select sub-location" /></SelectTrigger>
+              <SelectContent>{restockSubLocations.map(value => <SelectItem key={value} value={value}>{value}</SelectItem>)}</SelectContent>
+            </Select>
+          </Field>
+          <Field label="Quantity to Add *"><Input type="number" min="0.01" step="any" value={restock.quantity} onChange={event => setRestock({ ...restock, quantity: event.target.value })} /></Field>
+          <Field label="Unit"><Input value={selected?.unit || ''} disabled /></Field>
+          <Field label="Reference / Document No. *"><Input value={restock.documentNumber} onChange={event => setRestock({ ...restock, documentNumber: event.target.value })} placeholder="DR-2026-0001" /></Field>
+          <Field label="Supplier *"><Input value={restock.supplier} onChange={event => setRestock({ ...restock, supplier: event.target.value })} /></Field>
+          <Field label="Remarks"><Textarea value={restock.remarks} onChange={event => setRestock({ ...restock, remarks: event.target.value })} /></Field>
+          <DialogFooter><Button type="submit" className="bg-emerald-600 text-white hover:bg-emerald-700">Record Restock</Button></DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+    <Dialog open={modal === 'view'} onOpenChange={open => !open && setModal(null)}>
+      <DialogContent className="max-w-6xl">
+        <DialogHeader><DialogTitle>Stock Details</DialogTitle><DialogDescription>Current stock summary and transaction history for this item.</DialogDescription></DialogHeader>
+        {selected && <div className="space-y-6">
+          <div className="grid grid-cols-2 gap-4 text-sm md:grid-cols-3">
+            <Detail label="Item Name" value={selected.name} />
+            <Detail label="Item Code" value={selected.code} />
+            <Detail label="Category" value={selected.category} />
+            <Detail label="Unit" value={selected.unit} />
+            <Detail label="Total Issuance" value={`${totalIssuance(selected.id)} ${selected.unit}`} />
+            {stocks.filter(stock => stock.itemId === selected.id).flatMap(stock => [
+              <Detail key={`${stock.id}-location`} label="Location" value={warehouseLabel(stock.warehouse)} />,
+              <Detail key={`${stock.id}-sub-location`} label="Sub-location" value={displaySubLocation(stock)} />,
+              <Detail key={`${stock.id}-balance`} label={`${warehouseLabel(stock.warehouse)} Stock`} value={`${stock.quantity} ${selected.unit} (reorder at ${stock.minStockLevel})`} />,
+            ])}
+          </div>
+          <section className="space-y-3">
+            <div><h3 className="font-semibold text-neutral-900">Transaction History</h3><p className="text-sm text-neutral-500">Latest stock transactions for {selected.code}.</p></div>
+            <div className="overflow-x-auto rounded-lg border">
+              <Table>
+                <TableHeader><TableRow><TableHead>Date &amp; Time</TableHead><TableHead>Movement Type</TableHead><TableHead>Warehouse</TableHead><TableHead className="text-right">Quantity Change</TableHead><TableHead className="text-right">Quantity After</TableHead><TableHead>Reference</TableHead><TableHead>Performed By</TableHead><TableHead>Remarks</TableHead></TableRow></TableHeader>
+                <TableBody>
+                  {historyLoading ? <TableRow><TableCell colSpan={8} className="py-8 text-center text-neutral-500">Loading transactions…</TableCell></TableRow> : itemMovements.length === 0 ? <TableRow><TableCell colSpan={8} className="py-8 text-center text-neutral-500">No transactions yet</TableCell></TableRow> : itemMovements.map(move => <TableRow key={move.id}><TableCell className="whitespace-nowrap text-xs text-neutral-500">{new Date(move.createdAt).toLocaleString()}</TableCell><TableCell><Badge className={cn('border', move.type === 'RECEIVING' ? 'border-emerald-200 bg-emerald-100 text-emerald-800' : move.type === 'ISSUANCE' ? 'border-amber-200 bg-amber-100 text-amber-800' : move.type === 'TRANSFER' ? 'border-purple-200 bg-purple-100 text-purple-800' : move.type === 'RESTOCK' ? 'border-blue-200 bg-blue-100 text-blue-800' : 'border-neutral-200 bg-neutral-100 text-neutral-700')}>{move.type.replace(/_/g, ' ')}</Badge></TableCell><TableCell><Badge variant="outline" className={move.warehouse === 'FARM' ? 'border-blue-200 bg-blue-50 text-blue-700' : 'border-emerald-200 bg-emerald-50 text-emerald-700'}>{move.warehouse === 'FARM' ? 'Farm' : 'Engineering'}</Badge></TableCell><TableCell className={cn('text-right font-semibold', move.quantity >= 0 ? 'text-emerald-700' : 'text-red-600')}>{move.quantity >= 0 ? '+' : ''}{move.quantity} {selected.unit}</TableCell><TableCell className="text-right font-semibold">{move.quantityAfter} {selected.unit}</TableCell><TableCell><p className="text-xs text-neutral-500">{move.referenceType}</p><p className="font-medium">{move.documentNumber || move.referenceId || '-'}</p></TableCell><TableCell>{move.createdBy}</TableCell><TableCell className="max-w-48 text-sm text-neutral-600">{move.remarks || '—'}</TableCell></TableRow>)}
+                </TableBody>
+              </Table>
+            </div>
+            <TablePagination page={historyPage} pageSize={5} total={historyTotal} onPageChange={setHistoryPage} />
+          </section>
+        </div>}
+      </DialogContent>
+    </Dialog>
   </div>;
+}
+
+function InventoryColumnFilter({
+  label,
+  values,
+  selectedValues,
+  onChange,
+}: {
+  label: string;
+  values: string[];
+  selectedValues: string[];
+  onChange: (values: string[]) => void;
+}) {
+  const [search, setSearch] = useState('');
+  const visibleValues = values.filter(value => value.toLocaleLowerCase().includes(search.toLocaleLowerCase()));
+  const isActive = selectedValues.length > 0;
+
+  const toggleValue = (value: string, checked: boolean) => {
+    const current = selectedValues.length > 0 ? selectedValues : values;
+    const next = new Set(current);
+    if (checked) next.add(value);
+    else next.delete(value);
+    onChange(values.every(option => next.has(option)) ? [] : Array.from(next));
+  };
+
+  const selectVisibleValues = () => {
+    if (!search) {
+      onChange([]);
+      return;
+    }
+    const next = new Set(selectedValues);
+    visibleValues.forEach(value => next.add(value));
+    onChange(values.every(option => next.has(option)) ? [] : Array.from(next));
+  };
+
+  return (
+    <Popover>
+      <PopoverTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          aria-label={`${label} column filter${isActive ? ' (active)' : ''}`}
+          aria-pressed={isActive}
+          className={cn('relative h-7 w-7 shrink-0', isActive ? 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100' : 'text-neutral-400')}
+        >
+          <Filter className="h-3.5 w-3.5" />
+          {isActive && <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-emerald-600" />}
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent align="start" sideOffset={6} className="w-72 max-w-[calc(100vw-2rem)] p-3">
+        <div className="flex items-center gap-2 rounded-md border px-2">
+          <Search className="h-4 w-4 shrink-0 text-neutral-400" />
+          <Input
+            aria-label={`Search ${label} filter values`}
+            value={search}
+            onChange={event => setSearch(event.target.value)}
+            placeholder={`Search ${label}`}
+            className="h-9 border-0 px-0 shadow-none focus-visible:ring-0"
+          />
+        </div>
+        <div className="flex items-center justify-between py-2 text-xs">
+          <Button type="button" variant="link" size="sm" className="h-auto p-0 text-emerald-700" onClick={selectVisibleValues}>Select All</Button>
+          <Button type="button" variant="link" size="sm" className="h-auto p-0 text-neutral-500" onClick={() => onChange([])}>Clear</Button>
+        </div>
+        <div className="max-h-64 space-y-1 overflow-y-auto border-y py-2">
+          {visibleValues.length === 0 ? (
+            <p className="px-2 py-4 text-center text-sm text-neutral-500">No matching values</p>
+          ) : visibleValues.map(value => (
+            <label key={value} className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-sm hover:bg-emerald-50">
+              <Checkbox
+                checked={selectedValues.length === 0 || selectedValues.includes(value)}
+                onCheckedChange={checked => toggleValue(value, checked === true)}
+              />
+              <span className="min-w-0 flex-1 truncate" title={value}>{value || '(Empty)'}</span>
+            </label>
+          ))}
+        </div>
+        <p className="pt-2 text-xs text-neutral-500">{values.length} unique value{values.length === 1 ? '' : 's'}</p>
+      </PopoverContent>
+    </Popover>
+  );
 }
 
 function MetricCard({ title, value, icon: Icon, danger }: { title: string; value: string; icon: typeof Boxes; danger?: boolean }) { return <Card><CardContent className="flex items-center justify-between p-6"><div><p className="text-sm font-medium text-neutral-500">{title}</p><p className={cn('mt-2 text-3xl font-bold', danger ? 'text-red-600' : 'text-neutral-900')}>{value}</p></div><div className={cn('rounded-xl p-3', danger ? 'bg-red-50 text-red-600' : 'bg-emerald-50 text-emerald-600')}><Icon className="h-6 w-6" /></div></CardContent></Card>; }
 function Field({ label, children }: { label: string; children: React.ReactNode }) { return <div className="space-y-1.5"><label className="text-xs font-semibold uppercase tracking-wide text-neutral-600">{label}</label>{children}</div>; }
 function Detail({ label, value }: { label: string; value: string }) { return <div className="rounded-lg border bg-neutral-50 p-3"><p className="text-xs text-neutral-500">{label}</p><p className="mt-1 font-semibold text-neutral-900">{value}</p></div>; }
-function ItemForm({ form, setForm, restrictedLocation, userRole, onSubmit, submitLabel }: { form: ItemForm; setForm: (form: ItemForm) => void; restrictedLocation: Warehouse | null; userRole?: Role; onSubmit: (event: React.FormEvent) => void; submitLabel: string }) { const update = (key: keyof ItemForm, value: string) => setForm({ ...form, [key]: key === 'quantity' || key === 'reorderLevel' ? Number(value) : value }); const subLocations = stockSubLocationsForRole(userRole, form.location); return <form onSubmit={onSubmit} className="grid gap-4 md:grid-cols-2"><Field label="Item Name *"><Input value={form.name} onChange={e => update('name', e.target.value)} /></Field><Field label="Item Code / Part Code *"><Input value={form.code} onChange={e => update('code', e.target.value)} /></Field><Field label="Category *"><Input value={form.category} onChange={e => update('category', e.target.value)} /></Field><Field label="Quantity *"><Input type="number" min="0" step="any" value={form.quantity} onChange={e => update('quantity', e.target.value)} /></Field><Field label="Unit *"><Input value={form.unit} onChange={e => update('unit', e.target.value)} /></Field><Field label="Reorder Level *"><Input type="number" min="0" step="any" value={form.reorderLevel} onChange={e => update('reorderLevel', e.target.value)} /></Field><Field label="Warehouse *"><Select value={form.location} onValueChange={value => { const warehouse = value as Warehouse; setForm({ ...form, location: warehouse, subLocation: stockSubLocationsForRole(userRole, warehouse)[0] }); }} disabled={Boolean(restrictedLocation)}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent><SelectItem value="FARM">Farm Warehouse</SelectItem><SelectItem value="ENGINEERING">Engineering Warehouse</SelectItem></SelectContent></Select></Field><Field label="Sub-location *"><Select value={form.subLocation} onValueChange={value => update('subLocation', value)}><SelectTrigger><SelectValue placeholder="Select sub-location" /></SelectTrigger><SelectContent>{subLocations.map(value => <SelectItem key={value} value={value}>{value}</SelectItem>)}</SelectContent></Select></Field><DialogFooter className="md:col-span-2"><Button type="submit" className="bg-emerald-600 text-white hover:bg-emerald-700">{submitLabel}</Button></DialogFooter></form>; }
+function ItemForm({ form, setForm, restrictedLocation, userRole, onSubmit, submitLabel }: { form: ItemForm; setForm: (form: ItemForm) => void; restrictedLocation: Warehouse | null; userRole?: Role; onSubmit: (event: React.FormEvent) => void; submitLabel: string }) {
+  const update = (key: keyof ItemForm, value: string) => setForm({ ...form, [key]: key === 'quantity' || key === 'reorderLevel' ? Number(value) : value });
+  const subLocations = stockSubLocationsForRole(userRole, form.location);
+  return <form onSubmit={onSubmit} className="grid gap-4 md:grid-cols-2">
+    <Field label="Item Name *"><Input value={form.name} onChange={event => update('name', event.target.value)} /></Field>
+    <Field label="Item Code / Part Code *"><Input value={form.code} onChange={event => update('code', event.target.value)} /></Field>
+    <Field label="Category *"><Input value={form.category} onChange={event => update('category', event.target.value)} /></Field>
+    <Field label="Quantity *"><Input type="number" min="0" step="any" value={form.quantity} onChange={event => update('quantity', event.target.value)} /></Field>
+    <Field label="Unit *"><Input value={form.unit} onChange={event => update('unit', event.target.value)} /></Field>
+    <Field label="Reorder Level *"><Input type="number" min="0" step="any" value={form.reorderLevel} onChange={event => update('reorderLevel', event.target.value)} /></Field>
+    <Field label="Location *">
+      <Select value={form.location} onValueChange={value => {
+        const warehouse = value as Warehouse;
+        setForm({ ...form, location: warehouse, subLocation: stockSubLocationsForRole(userRole, warehouse)[0] });
+      }} disabled={Boolean(restrictedLocation)}>
+        <SelectTrigger><SelectValue /></SelectTrigger>
+        <SelectContent><SelectItem value="FARM">Farm Warehouse</SelectItem><SelectItem value="ENGINEERING">Engineering Warehouse</SelectItem></SelectContent>
+      </Select>
+    </Field>
+    <Field label="Sub-location *">
+      <Select value={form.subLocation} onValueChange={value => update('subLocation', value)}>
+        <SelectTrigger><SelectValue placeholder="Select sub-location" /></SelectTrigger>
+        <SelectContent>{subLocations.map(value => <SelectItem key={value} value={value}>{value}</SelectItem>)}</SelectContent>
+      </Select>
+    </Field>
+    <DialogFooter className="md:col-span-2"><Button type="submit" className="bg-emerald-600 text-white hover:bg-emerald-700">{submitLabel}</Button></DialogFooter>
+  </form>;
+}

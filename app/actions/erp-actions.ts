@@ -344,11 +344,14 @@ export async function bulkCreateInventoryItems(input: { rows: unknown[]; userId:
   return { createdCount: createdItems.length, errors, items: createdItems };
 }
 
-export async function restockInventory(input: { itemId: string; warehouse: Warehouse; quantity: number; documentNumber: string; supplier: string; remarks?: string; createdBy: string; userId: string }) {
+export async function restockInventory(input: { itemId: string; warehouse: Warehouse; subLocation: string; quantity: number; documentNumber: string; supplier: string; remarks?: string; createdBy: string; userId: string }) {
   const actor = await requireWarehousePermission(input.userId, 'inventory:manage', input.warehouse);
+  if (!stockSubLocationsForRole(actor.role, input.warehouse).includes(input.subLocation)) {
+    throw new Error('Sub-location is not authorized for this role and warehouse.');
+  }
   return prisma.$transaction(async tx => {
     if (!Number.isFinite(input.quantity) || input.quantity <= 0) throw new Error('Restock quantity must be greater than zero.');
-    const stock = await tx.warehouseStock.upsert({ where: { itemId_warehouse: { itemId: input.itemId, warehouse: input.warehouse } }, update: { quantity: { increment: input.quantity } }, create: { itemId: input.itemId, warehouse: input.warehouse, quantity: input.quantity, minStockLevel: 5 } });
+    const stock = await tx.warehouseStock.upsert({ where: { itemId_warehouse: { itemId: input.itemId, warehouse: input.warehouse } }, update: { quantity: { increment: input.quantity }, subLocation: input.subLocation }, create: { itemId: input.itemId, warehouse: input.warehouse, subLocation: input.subLocation, quantity: input.quantity, minStockLevel: 5 } });
     await tx.stockMovement.create({ data: { itemId: input.itemId, warehouse: input.warehouse, quantity: input.quantity, quantityAfter: stock.quantity, type: 'RESTOCK', referenceId: input.documentNumber, referenceType: 'RESTOCK', createdBy: actor.name, documentNumber: input.documentNumber, supplier: input.supplier, remarks: input.remarks } });
     return stockDto(stock);
   });
@@ -1393,7 +1396,19 @@ export async function getInventoryListPage(input: ListPageInput & { warehouse?: 
   const search = input.search?.trim();
   const where: Prisma.WarehouseStockWhereInput = {
     ...(input.warehouse && input.warehouse !== 'ALL' ? { warehouse: input.warehouse } : {}),
-    ...(search ? { item: { OR: [{ name: { contains: search } }, { code: { contains: search } }, { category: { contains: search } }] } } : {}),
+    NOT: {
+      quantity: 0,
+      OR: [
+        { subLocation: { in: ['', 'Unspecified'] } },
+        { subLocation: { endsWith: '· Unspecified', mode: 'insensitive' } },
+        { subLocation: { endsWith: '- Unspecified', mode: 'insensitive' } },
+      ],
+    },
+    ...(search ? { item: { OR: [
+      { name: { contains: search, mode: 'insensitive' } },
+      { code: { contains: search, mode: 'insensitive' } },
+      { category: { contains: search, mode: 'insensitive' } },
+    ] } } : {}),
   };
   const [values, total] = await Promise.all([
     prisma.warehouseStock.findMany({ where, include: { item: true }, orderBy: [{ item: { name: 'asc' } }, { warehouse: 'asc' }], skip: (page - 1) * listPageSize, take: listPageSize }),

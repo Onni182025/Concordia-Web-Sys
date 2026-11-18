@@ -9,6 +9,7 @@ import { reportDefinitions, type ReportFilters, type ReportKey, type ReportRow, 
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
@@ -84,7 +85,7 @@ export default function ReportView({ report }: ReportViewProps) {
     };
   }, [filters, page, report, user?.id]);
 
-  const updateFilter = (key: keyof ReportFilters, value: string) => {
+  const updateFilter = (key: keyof ReportFilters, value: string | boolean) => {
     setFilters(current => ({ ...current, [key]: value }));
     setPage(1);
   };
@@ -205,6 +206,16 @@ export default function ReportView({ report }: ReportViewProps) {
             </Select>
           )}
 
+          {report === 'stock-inventory' && (
+            <label className="flex items-center gap-2 rounded-md border border-emerald-100 px-3 py-2 text-sm text-neutral-700">
+              <Checkbox
+                checked={filters.includeZero === true}
+                onCheckedChange={checked => updateFilter('includeZero', checked === true)}
+              />
+              Include zero quantity
+            </label>
+          )}
+
           {report === 'stock-movements' && (
             <Select value={filters.movementType || 'ALL'} onValueChange={value => updateFilter('movementType', value)}>
               <SelectTrigger aria-label="Movement type filter" className="w-[190px]"><SelectValue placeholder="Movement type" /></SelectTrigger>
@@ -266,7 +277,7 @@ export default function ReportView({ report }: ReportViewProps) {
             </Select>
           )}
 
-          <Button type="button" variant="ghost" onClick={() => setFilters({})} disabled={Object.keys(filters).length === 0}>
+          <Button type="button" variant="ghost" onClick={() => { setFilters({}); setPage(1); }} disabled={Object.keys(filters).length === 0}>
             <RefreshCw className="mr-2 h-4 w-4" />Clear filters
           </Button>
         </CardContent>
