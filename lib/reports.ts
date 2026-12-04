@@ -31,8 +31,8 @@ export type ReportColumn = {
 
 export const reportDefinitions: Record<ReportKey, { title: string; description: string; columns: ReportColumn[] }> = {
   'stock-inventory': {
-    title: 'Stock Inventory Report',
-    description: 'Current on-hand inventory by warehouse. Zero-quantity rows are hidden unless included.',
+    title: 'Daily Stock Report',
+    description: 'Warehouse-level balances as of the selected date; associated sub-locations are listed together.',
     columns: [
       { key: 'itemCode', label: 'Item Code' },
       { key: 'name', label: 'Name' },
@@ -143,7 +143,7 @@ export const reportDefinitions: Record<ReportKey, { title: string; description: 
 };
 
 export const reportNavigation: Array<{ key: ReportKey; label: string }> = [
-  { key: 'stock-inventory', label: 'Stock Inventory Report' },
+  { key: 'stock-inventory', label: 'Daily Stock Report' },
   { key: 'low-stock', label: 'Low Stock Report' },
   { key: 'stock-movements', label: 'Stock Movement Report' },
   { key: 'work-orders', label: 'Job Order Report' },

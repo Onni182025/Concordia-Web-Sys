@@ -2,7 +2,6 @@
 
 import { requirePermission } from '@/lib/rbac-server';
 import type { ReportFilters, ReportKey, ReportRow } from '@/lib/reports';
-import { displaySubLocation } from '@/lib/stock-location';
 import { prisma } from '@/src/lib/prisma';
 import { Prisma, type Warehouse } from '@prisma/client';
 
@@ -30,9 +29,9 @@ function isOneOf<T extends readonly string[]>(value: string | undefined, options
 function parseDate(value: string | undefined, endOfDay = false): Date | undefined {
   if (!value) return undefined;
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) throw new Error('Report dates must use YYYY-MM-DD format.');
-  const date = new Date(`${value}T${endOfDay ? '23:59:59.999' : '00:00:00.000'}`);
-  if (Number.isNaN(date.getTime())) throw new Error('A report date is invalid.');
-  return date;
+  const date = new Date(`${value}T00:00:00.000Z`);
+  if (Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== value) throw new Error('A report date is invalid.');
+  return endOfDay ? new Date(date.getTime() + 24 * 60 * 60 * 1000 - 1) : date;
 }
 
 function dateRange(filters: ReportFilters) {
@@ -40,6 +39,20 @@ function dateRange(filters: ReportFilters) {
   const to = parseDate(filters.to, true);
   if (from && to && from > to) throw new Error('The start date must be on or before the end date.');
   return from || to ? { gte: from, lte: to } : undefined;
+}
+
+function inventoryReportDate(filters: ReportFilters): { date: string; end: Date } {
+  const from = parseDate(filters.from);
+  const to = parseDate(filters.to);
+  if (!from || !to || !filters.to) {
+    throw new Error('From Date and To Date are required for the Daily Stock Report.');
+  }
+  if (from > to) throw new Error('To Date cannot be before From Date.');
+  const today = parseDate(new Date().toISOString().slice(0, 10));
+  if (today && to > today) throw new Error('Report dates cannot be in the future.');
+  const end = parseDate(filters.to, true);
+  if (!end) throw new Error('To Date is invalid.');
+  return { date: filters.to, end };
 }
 
 function warehouseFilter(filters: ReportFilters): Warehouse | undefined {
@@ -70,38 +83,93 @@ export async function getReportData(
     case 'stock-inventory':
     case 'low-stock': {
       if (report === 'stock-inventory') {
-        const reportDate = new Date().toISOString().slice(0, 10);
+        const reportDate = inventoryReportDate(filters);
         if (filters.includeZero !== undefined && typeof filters.includeZero !== 'boolean') {
           throw new Error('Include zero quantity must be enabled or disabled.');
         }
-        const stockWhere: Prisma.WarehouseStockWhereInput = {
-          ...(warehouse ? { warehouse } : {}),
-          ...(filters.includeZero ? {} : { quantity: { not: 0 } }),
-        };
-        const [stocks, totalStocks] = await Promise.all([
-          prisma.warehouseStock.findMany({
-            where: stockWhere,
-            include: { item: true },
-            orderBy: [{ item: { name: 'asc' } }, { warehouse: 'asc' }, { id: 'asc' }],
-            skip,
-            take: PAGE_SIZE,
-          }),
-          prisma.warehouseStock.count({ where: stockWhere }),
+        const warehouseStockFilter = warehouse
+          ? Prisma.sql`WHERE ws."warehouse" = CAST(${warehouse} AS "Warehouse")`
+          : Prisma.empty;
+        const warehouseMovementFilter = warehouse
+          ? Prisma.sql`AND movement."warehouse" = CAST(${warehouse} AS "Warehouse")`
+          : Prisma.empty;
+        const stockBalanceCte = Prisma.sql`
+          WITH current_stock AS (
+            SELECT
+              ws."itemId",
+              ws."warehouse",
+              SUM(ws."quantity") AS "currentQuantity",
+              MAX(ws."minStockLevel") AS "reorderLevel",
+              STRING_AGG(DISTINCT sub_location.name, ', ' ORDER BY sub_location.name) AS "location"
+            FROM "WarehouseStock" AS ws
+            INNER JOIN "SubLocation" AS sub_location ON sub_location.id = ws."subLocationId"
+            ${warehouseStockFilter}
+            GROUP BY ws."itemId", ws."warehouse"
+          ),
+          later_movements AS (
+            SELECT movement."itemId", movement."warehouse", SUM(movement."quantity") AS "quantityChange"
+            FROM "StockMovement" AS movement
+            WHERE movement."createdAt" > ${reportDate.end}
+            ${warehouseMovementFilter}
+            GROUP BY movement."itemId", movement."warehouse"
+          ),
+          balances AS (
+            SELECT
+              item.code AS "itemCode",
+              item.name,
+              item.category,
+              current_stock."currentQuantity" - COALESCE(later_movements."quantityChange", 0) AS quantity,
+              item.unit,
+              current_stock."reorderLevel",
+              current_stock."warehouse",
+              current_stock."location"
+            FROM current_stock
+            INNER JOIN "Item" AS item ON item.id = current_stock."itemId"
+            LEFT JOIN later_movements
+              ON later_movements."itemId" = current_stock."itemId"
+              AND later_movements."warehouse" = current_stock."warehouse"
+          )
+        `;
+        const balanceFilter = filters.includeZero ? Prisma.sql`TRUE` : Prisma.sql`quantity <> 0`;
+        const [stocks, countResult] = await Promise.all([
+          prisma.$queryRaw<Array<{
+            itemCode: string;
+            name: string;
+            category: string;
+            quantity: unknown;
+            unit: string;
+            reorderLevel: unknown;
+            warehouse: Warehouse;
+            location: string;
+          }>>(Prisma.sql`
+            ${stockBalanceCte}
+            SELECT "itemCode", name, category, quantity, unit, "reorderLevel", warehouse, location
+            FROM balances
+            WHERE ${balanceFilter}
+            ORDER BY name ASC, warehouse ASC, "itemCode" ASC
+            LIMIT ${PAGE_SIZE} OFFSET ${skip}
+          `),
+          prisma.$queryRaw<Array<{ total: bigint | number }>>(Prisma.sql`
+            ${stockBalanceCte}
+            SELECT COUNT(*) AS total
+            FROM balances
+            WHERE ${balanceFilter}
+          `),
         ]);
         return {
           rows: stocks.map(stock => ({
-            itemCode: stock.item.code,
-            name: stock.item.name,
-            category: stock.item.category,
+            itemCode: stock.itemCode,
+            name: stock.name,
+            category: stock.category,
             quantity: n(stock.quantity),
-            unit: stock.item.unit,
-            reorderLevel: n(stock.minStockLevel),
+            unit: stock.unit,
+            reorderLevel: n(stock.reorderLevel),
             warehouse: stock.warehouse === 'FARM' ? 'Farm Warehouse' : 'Engineering Warehouse',
-            location: displaySubLocation(stock),
+            location: stock.location,
           })),
           departments,
-          totalRows: totalStocks,
-          reportDate,
+          totalRows: n(countResult[0]?.total ?? 0),
+          reportDate: reportDate.date,
         };
       }
 

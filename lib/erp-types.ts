@@ -44,8 +44,7 @@ export type Permission =
   | 'users:create'
   | 'users:update'
   | 'users:deactivate'
-  | 'users:create-super-admin'
-  | 'settings:manage';
+  | 'users:create-super-admin';
 export type Warehouse = 'ENGINEERING' | 'FARM';
 export type RequestType = 'MRRF' | 'EPRF';
 export type Priority = 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
@@ -54,7 +53,9 @@ export type MRSStatus = 'PENDING' | 'APPROVED' | 'ISSUED' | 'FULFILLED' | 'REJEC
 
 export interface User { id: string; employeeId?: string; email: string; name: string; role: Role; permissions?: Permission[]; department?: string; isActive: boolean; password?: string; createdAt: string; }
 export interface Item { id: string; code: string; name: string; description: string; category: string; unit: string; }
-export interface WarehouseStock { id: string; itemId: string; warehouse: Warehouse; subLocation: string; quantity: number; minStockLevel: number; }
+export interface InventorySubLocation { id: string; name: string; isActive: boolean; }
+export interface InventoryLocation { id: string; name: string; warehouse: Warehouse; isActive: boolean; subLocations: InventorySubLocation[]; }
+export interface WarehouseStock { id: string; itemId: string; warehouse: Warehouse; locationId: string; locationName: string; subLocationId: string; subLocation: string; quantity: number; minStockLevel: number; }
 export interface WorkOrderItem { id: string; workOrderId: string; itemId: string; quantityNeeded: number; quantityIssued: number; item?: { id: string; code: string; name: string; unit: string }; }
 export interface WorkOrderMRSItem { id: string; itemId?: string; quantityRequested: number; quantityIssued: number; }
 export interface WorkOrderMRS { id: string; mrsNumber: string; status: MRSStatus; dateRequested: string; createdAt: string; itemCount: number; disapprovedBy?: string; items: WorkOrderMRSItem[]; }

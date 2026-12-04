@@ -62,7 +62,9 @@ export default function StockTransferDialog({ items, stocks, performedBy, userId
     form.setValue(`items.${index}.unit`, item.unit);
   };
 
-  const available = (itemId: string) => Number(stocks.find(stock => stock.itemId === itemId && stock.warehouse === source)?.quantity || 0);
+  const available = (itemId: string) => stocks
+    .filter(stock => stock.itemId === itemId && stock.warehouse === source)
+    .reduce((total, stock) => total + stock.quantity, 0);
   const changeSource = (value: string) => {
     const nextSource = value as Warehouse;
     if (nextSource === source) return;

@@ -3,11 +3,13 @@
 import type { Permission, Role } from '@/lib/erp-types';
 import { ALL_PERMISSIONS, DEFAULT_ROLE_PERMISSIONS, ROLES } from '@/lib/rbac';
 import { ensureRolePermissions } from '@/lib/rbac-data';
-import { requirePermission, requireRole } from '@/lib/rbac-server';
+import { requireAuthenticatedUser } from '@/lib/rbac-server';
+import { isSettingsAdministrator } from '@/lib/rbac';
 import { prisma } from '@/src/lib/prisma';
 
 export async function getRolePermissionSettings(userId: string) {
-  await requireRole(userId, 'SUPER_ADMIN');
+  const actor = await requireAuthenticatedUser(userId);
+  if (!isSettingsAdministrator(actor.role)) throw new Error('You do not have permission to manage role permissions.');
   await ensureRolePermissions();
   const rows = await prisma.rolePermission.findMany({ orderBy: [{ role: 'asc' }, { permission: 'asc' }] });
   return ROLES.map(role => ({
@@ -24,7 +26,9 @@ export async function getRolePermissionSettings(userId: string) {
 }
 
 export async function saveRolePermissions(input: { userId: string; role: Role; permissions: Permission[] }) {
-  const actor = await requireRole(input.userId, 'SUPER_ADMIN');
+  const actor = await requireAuthenticatedUser(input.userId);
+  if (!isSettingsAdministrator(actor.role)) throw new Error('You do not have permission to manage role permissions.');
+  if (actor.role === 'ADMIN' && input.role === 'SUPER_ADMIN') throw new Error('Only Super Admin can modify Super Admin permissions.');
   if (!ROLES.includes(input.role)) throw new Error('Select a valid role.');
   if (!Array.isArray(input.permissions) || input.permissions.some(permission => !ALL_PERMISSIONS.includes(permission))) {
     throw new Error('The permission list contains an unsupported permission.');

@@ -4,7 +4,7 @@ This is a legacy guide for deploying the former MySQL-backed application on an A
 
 The commands below are retained for reference and do not apply to the PostgreSQL schema.
 
-> **Important for this codebase:** the project currently uses Next.js 13.5.1 and does not include Prisma migration files. Treat this as a limited beta on a trusted network, not a public production launch. Review and update dependencies, test a migration strategy, and have a recoverable database backup before production use.
+> **Important for this codebase:** this legacy guide predates the active Netlify/Neon deployment and its checked-in Locations migration. Follow [NETLIFY_NEON_DEPLOYMENT.md](./NETLIFY_NEON_DEPLOYMENT.md) for current database setup and migration instructions.
 
 > **HTTPS is required for sign-in in production mode.** The session cookie is `Secure` when `NODE_ENV=production`; browsers will not send it over plain HTTP. Use HTTPS even on the LAN (a certificate warning is expected for a self-signed beta certificate).
 

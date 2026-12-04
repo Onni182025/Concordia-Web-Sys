@@ -124,6 +124,35 @@ model User {
   updatedAt   DateTime @updatedAt
 }
 
+model Location {
+  id            String        @id @default(uuid())
+  name          String
+  normalizedName String
+  warehouse     Warehouse
+  isActive      Boolean       @default(true)
+  subLocations  SubLocation[]
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+
+  @@unique([warehouse, normalizedName])
+  @@index([warehouse, isActive])
+}
+
+model SubLocation {
+  id          String           @id @default(uuid())
+  locationId  String
+  location    Location         @relation(fields: [locationId], references: [id], onDelete: Restrict)
+  name        String
+  normalizedName String
+  isActive    Boolean          @default(true)
+  stocks      WarehouseStock[]
+  createdAt   DateTime         @default(now())
+  updatedAt   DateTime         @updatedAt
+
+  @@unique([locationId, normalizedName])
+  @@index([locationId, isActive])
+}
+
 model RolePermission {
   id         String   @id @default(uuid())
   role       Role
@@ -201,16 +230,18 @@ model StockTransferItem {
 }
 
 model WarehouseStock {
-  id            String    @id @default(uuid())
+  id            String       @id @default(uuid())
   itemId        String
-  item          Item      @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  item          Item         @relation(fields: [itemId], references: [id], onDelete: Cascade)
   warehouse     Warehouse
-  subLocation   String    @default("Unspecified")
-  quantity      Decimal   @default(0.0) @db.Decimal(12, 3)
-  minStockLevel Decimal   @default(5.0) @db.Decimal(12, 3)
-  updatedAt     DateTime  @updatedAt
+  subLocation   String       @default("Unspecified")
+  subLocationId String
+  subLocationRef SubLocation @relation(fields: [subLocationId], references: [id], onDelete: Restrict)
+  quantity      Decimal      @default(0.0) @db.Decimal(12, 3)
+  minStockLevel Decimal      @default(5.0) @db.Decimal(12, 3)
+  updatedAt     DateTime     @updatedAt
 
-  @@unique([itemId, warehouse])
+  @@unique([itemId, subLocationId])
   @@index([warehouse, itemId])
 }
 

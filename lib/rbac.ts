@@ -80,13 +80,12 @@ export const PERMISSION_GROUPS: Array<{ label: string; permissions: Array<{ key:
     { key: 'movements:view', label: 'View stock movements' },
     { key: 'reports:view', label: 'View reports' },
   ] },
-  { label: 'User Management and Settings', permissions: [
+  { label: 'User Management', permissions: [
     { key: 'users:view', label: 'View users' },
     { key: 'users:create', label: 'Create users' },
     { key: 'users:update', label: 'Update users' },
     { key: 'users:deactivate', label: 'Activate/deactivate users' },
     { key: 'users:create-super-admin', label: 'Create Super Admin' },
-    { key: 'settings:manage', label: 'Manage document series settings' },
   ] },
 ];
 
@@ -103,14 +102,13 @@ export const REQUEST_DISAPPROVER_ROLES = MRRF_APPROVER_ROLES;
 
 const adminPermissions: Permission[] = ALL_PERMISSIONS.filter(permission => permission !== 'users:create-super-admin');
 const accountingPermissions: Permission[] = ALL_PERMISSIONS.filter(permission =>
-  !permission.startsWith('users:') && permission !== 'settings:manage',
+  !permission.startsWith('users:'),
 );
 const operationalPermissions: Permission[] = ALL_PERMISSIONS.filter(permission =>
-  !permission.startsWith('users:') && permission !== 'settings:manage',
+  !permission.startsWith('users:'),
 );
 const requesterPermissions: Permission[] = ALL_PERMISSIONS.filter(permission =>
   !permission.startsWith('users:')
-  && permission !== 'settings:manage'
   && permission !== 'reports:view'
   && !permission.startsWith('receiving:'),
 );
@@ -165,14 +163,11 @@ export const warehouseForRole = (role: Role | null | undefined): Warehouse | nul
   return null;
 };
 
-const farmSubLocations = ['Container Van', 'Farm Warehouse (SC)'] as const;
-const engineeringSubLocations = ['Eng. Warehouse', 'Fabrication Area', "Eng. Manager's Office", 'Farm Warehouse (SC)'] as const;
+export const isSettingsAdministrator = (role: Role | null | undefined) =>
+  role === 'ADMIN' || role === 'SUPER_ADMIN';
 
-export function stockSubLocationsForRole(role: Role | null | undefined, warehouse: Warehouse): string[] {
-  if (role === 'FARM_WH_PERSONNEL' || role === 'FARM_WH_SUPERVISOR') return [...farmSubLocations];
-  if (role === 'ENGINEERING_WH_PERSONNEL' || role === 'ENGINEERING_SUPERVISOR') return [...engineeringSubLocations];
-  return warehouse === 'FARM' ? [...farmSubLocations] : [...engineeringSubLocations];
-}
+export const canAccessSettings = (role: Role | null | undefined) =>
+  isSettingsAdministrator(role) || warehouseForRole(role) !== null;
 
 export const canManageUser = (actor: Role, target: Role) =>
   actor === 'SUPER_ADMIN' || (actor === 'ADMIN' && target !== 'SUPER_ADMIN');

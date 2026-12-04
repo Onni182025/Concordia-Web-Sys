@@ -1,20 +1,33 @@
 'use server';
 
 import { prisma } from '@/src/lib/prisma';
-import { can, canDisapproveRequest, canManageUser, stockSubLocationsForRole, warehouseForRole } from '@/lib/rbac';
-import { requireAuthenticatedUser, requirePermission, requireWarehousePermission } from '@/lib/rbac-server';
+import { can, canDisapproveRequest, canManageUser, warehouseForRole } from '@/lib/rbac';
+import { requireAuthenticatedUser, requirePermission, requireSettingsAdministrator, requireWarehousePermission } from '@/lib/rbac-server';
 import bcrypt from 'bcryptjs';
 import { Prisma, type DocumentSeriesType } from '@prisma/client';
 import { z } from 'zod';
-import type { Item, MRS, MRSItem, Receiving, StockMovement, User, Warehouse, WarehouseStock, WorkOrder, WorkOrderItem } from '@/lib/erp-types';
+import type { Item, MRS, MRSItem, Receiving, Role, StockMovement, User, Warehouse, WarehouseStock, WorkOrder, WorkOrderItem } from '@/lib/erp-types';
 import { mrsFormSchema, type MRSFormValues } from '@/lib/schemas/mrs-schema';
 import { workOrderFormSchema } from '@/lib/schemas/work-order-schema';
+import { ensureDefaultLocations } from '@/lib/default-locations';
 
 const dateOnly = (value: Date) => value.toISOString().split('T')[0];
 const numberValue = (value: unknown) => Number(value);
+const reorderLevelForWarehouse = (stocks: Array<{ warehouse: Warehouse; minStockLevel: unknown }>, warehouse: Warehouse) =>
+  stocks.filter(stock => stock.warehouse === warehouse).reduce((level, stock) => Math.max(level, numberValue(stock.minStockLevel)), 0);
 const userDto = (value: any): User => ({ ...value, createdAt: dateOnly(value.createdAt), password: undefined });
 const itemDto = (value: any): Item => ({ id: value.id, code: value.code, name: value.name, description: value.description || '', category: value.category, unit: value.unit });
-const stockDto = (value: any): WarehouseStock => ({ id: value.id, itemId: value.itemId, warehouse: value.warehouse, subLocation: value.subLocation || 'Unspecified', quantity: numberValue(value.quantity), minStockLevel: numberValue(value.minStockLevel) });
+const stockDto = (value: any): WarehouseStock => ({
+  id: value.id,
+  itemId: value.itemId,
+  warehouse: value.warehouse,
+  locationId: value.subLocationRef?.locationId || '',
+  locationName: value.subLocationRef?.location?.name || (value.warehouse === 'FARM' ? 'Farm Warehouse' : 'Engineering Warehouse'),
+  subLocationId: value.subLocationId || value.subLocationRef?.id || '',
+  subLocation: value.subLocation || value.subLocationRef?.name || 'Unspecified',
+  quantity: numberValue(value.quantity),
+  minStockLevel: numberValue(value.minStockLevel),
+});
 const workOrderItemDto = (value: any): WorkOrderItem => ({ id: value.id, workOrderId: value.workOrderId, itemId: value.itemId, quantityNeeded: numberValue(value.quantityNeeded), quantityIssued: numberValue(value.quantityIssued), item: value.item ? { id: value.item.id, code: value.item.code, name: value.item.name, unit: value.item.unit } : undefined });
 const mrsItemDto = (value: any): MRSItem => ({ id: value.id, mrsId: value.mrsId, itemId: value.itemId || undefined, customItemName: value.customItemName || undefined, description: value.description || undefined, unit: value.unit || undefined, quantityRequested: numberValue(value.quantityRequested), quantityApproved: numberValue(value.quantityApproved), quantityIssued: numberValue(value.quantityIssued), purpose: value.purpose || undefined, notInInventory: value.notInInventory, purchaseRequestStatus: value.purchaseRequestStatus || undefined });
 const workOrderDto = (value: any): WorkOrder => ({ id: value.id, woNumber: value.woNumber, type: value.type, dateRequested: dateOnly(value.dateRequested), dateNeeded: dateOnly(value.dateNeeded), department: value.department, machineEquipment: value.machineEquipment, areaBuilding: value.areaBuilding, specification: value.specification, description: value.description, priority: value.priority, requestedBy: value.requestedBy, status: value.status, createdById: value.createdById, createdAt: dateOnly(value.createdAt), cancelledBy: value.cancelledBy || undefined, cancelledAt: value.cancelledAt?.toISOString(), cancelReason: value.cancelReason || undefined, editedBy: value.editedBy || undefined, editedAt: value.editedAt?.toISOString(), disapprovedBy: value.disapprovedBy || undefined, disapprovedAt: value.disapprovedAt?.toISOString(), disapproveReason: value.disapproveReason || undefined, items: value.items?.map(workOrderItemDto), ...(value.mrsList ? { mrsList: value.mrsList.map((mrs: any) => ({ id: mrs.id, mrsNumber: mrs.mrsNumber, status: mrs.status, dateRequested: dateOnly(mrs.dateRequested), createdAt: dateOnly(mrs.createdAt), itemCount: mrs.items.length, disapprovedBy: mrs.disapprovedBy || undefined, items: mrs.items.map((item: any) => ({ id: item.id, itemId: item.itemId || undefined, quantityRequested: numberValue(item.quantityRequested), quantityIssued: numberValue(item.quantityIssued) })) })) } : {}) });
@@ -60,6 +73,76 @@ const formatDocumentNumber = (
   return `${series.prefix}${year}${String(number).padStart(series.padding, '0')}`;
 };
 
+async function resolveStockLocation(
+  tx: Prisma.TransactionClient,
+  role: Role,
+  locationId: string,
+  subLocationId: string,
+) {
+  const subLocation = await tx.subLocation.findUnique({
+    where: { id: subLocationId },
+    include: { location: true },
+  });
+  if (
+    !subLocation
+    || !subLocation.isActive
+    || !subLocation.location.isActive
+    || subLocation.locationId !== locationId
+  ) {
+    throw new Error('Select an active sub-location under the selected location.');
+  }
+  const assignedWarehouse = warehouseForRole(role);
+  if (assignedWarehouse && assignedWarehouse !== subLocation.location.warehouse) {
+    throw new Error(`Your role can only manage the ${assignedWarehouse} Warehouse.`);
+  }
+  return { location: subLocation.location, subLocation };
+}
+
+async function defaultStockLocation(tx: Prisma.TransactionClient, warehouse: Warehouse) {
+  await ensureDefaultLocations(tx);
+  const standardLocationName = warehouse === 'FARM' ? 'Farm Warehouse' : 'Engineering Warehouse';
+  const standardSubLocationName = warehouse === 'FARM' ? 'Container Van' : 'Eng. Warehouse';
+  let location = await tx.location.findFirst({
+    where: { warehouse, isActive: true, name: { equals: standardLocationName, mode: 'insensitive' } },
+    include: { subLocations: { where: { isActive: true }, orderBy: { createdAt: 'asc' } } },
+  });
+  if (!location?.subLocations.length) {
+    location = await tx.location.findFirst({
+      where: { warehouse, isActive: true, subLocations: { some: { isActive: true } } },
+      include: { subLocations: { where: { isActive: true }, orderBy: { createdAt: 'asc' } } },
+      orderBy: { name: 'asc' },
+    });
+  }
+  if (!location?.subLocations.length) {
+    throw new Error(`No active location and sub-location are configured for the ${warehouse} Warehouse.`);
+  }
+  const subLocation = location.subLocations.find(value => value.name.toLocaleLowerCase() === standardSubLocationName.toLocaleLowerCase()) || location.subLocations[0];
+  return { location, subLocation };
+}
+
+async function decrementStockAcrossLocations(
+  tx: Prisma.TransactionClient,
+  stocks: Array<{ id: string; quantity: Prisma.Decimal }>,
+  amount: number,
+) {
+  let remaining = amount;
+  const changes: Array<{ stockId: string; quantity: number; quantityAfter: Prisma.Decimal }> = [];
+  for (const stock of stocks) {
+    if (remaining <= 0) break;
+    const available = Number(stock.quantity);
+    const quantity = Math.min(available, remaining);
+    if (quantity <= 0) continue;
+    const updated = await tx.warehouseStock.update({
+      where: { id: stock.id },
+      data: { quantity: { decrement: quantity } },
+    });
+    remaining -= quantity;
+    changes.push({ stockId: stock.id, quantity, quantityAfter: updated.quantity });
+  }
+  if (remaining > 0.0005) throw new Error('Insufficient stock for this warehouse.');
+  return changes;
+}
+
 async function ensureDocumentSeries(tx: Prisma.TransactionClient, type: DocumentSeriesType) {
   return tx.documentSeries.upsert({
     where: { type },
@@ -97,7 +180,7 @@ export async function getDocumentNumberPreview(type: DocumentSeriesType, userId:
 }
 
 export async function getDocumentSeriesSettings(userId: string) {
-  await requirePermission(userId, 'settings:manage');
+  await requireSettingsAdministrator(userId);
   return Promise.all((Object.keys(defaultDocumentSeries) as DocumentSeriesType[]).map(type =>
     prisma.documentSeries.upsert({
       where: { type },
@@ -190,7 +273,7 @@ export async function updateDocumentSeries(input: {
   padding: number;
   yearFormat: '' | 'YYYY' | 'YY';
 }) {
-  await requirePermission(input.userId, 'settings:manage');
+  await requireSettingsAdministrator(input.userId);
   const prefix = input.prefix.trim();
   if (!prefix) throw new Error('A document prefix is required.');
   if (!Number.isInteger(input.nextNumber) || input.nextNumber < 1 || input.nextNumber >= maximumDocumentSeriesNumber) {
@@ -209,7 +292,11 @@ export async function updateDocumentSeries(input: {
 
 export async function getInventoryData(userId: string) {
   await requirePermission(userId, 'inventory:view');
-  const [items, stocks, issuance] = await Promise.all([prisma.item.findMany({ orderBy: { name: 'asc' } }), prisma.warehouseStock.findMany(), prisma.stockMovement.groupBy({ by: ['itemId'], where: { type: 'ISSUANCE' }, _sum: { quantity: true } })]);
+  const [items, stocks, issuance] = await Promise.all([
+    prisma.item.findMany({ orderBy: { name: 'asc' } }),
+    prisma.warehouseStock.findMany({ include: { subLocationRef: { include: { location: true } } } }),
+    prisma.stockMovement.groupBy({ by: ['itemId'], where: { type: 'ISSUANCE' }, _sum: { quantity: true } }),
+  ]);
   return { items: items.map(itemDto), stocks: stocks.map(stockDto), issuanceTotals: Object.fromEntries(issuance.map(value => [value.itemId, Math.abs(numberValue(value._sum.quantity))])) };
 }
 
@@ -220,42 +307,41 @@ const inventoryStockRowSchema = z.object({
   quantity: z.number().finite().min(0, 'Quantity cannot be negative'),
   unit: z.string().trim().min(1, 'Unit is required'),
   reorderLevel: z.number().finite().min(0, 'Reorder level cannot be negative'),
-  location: z.enum(['FARM', 'ENGINEERING']),
-  subLocation: z.string().trim().min(1, 'Select a stock sub-location'),
+  locationId: z.string().trim().min(1, 'Select a location'),
+  subLocationId: z.string().trim().min(1, 'Select a stock sub-location'),
 });
 type BulkStockRow = z.infer<typeof inventoryStockRowSchema>;
 const disapprovalReasonSchema = z.string().trim().min(1, 'A disapproval reason is required.').max(2000, 'Disapproval reason must be 2,000 characters or fewer.');
 
-export async function saveInventoryItem(input: { id?: string; name: string; code: string; category: string; description?: string; unit: string; quantity: number; reorderLevel: number; location: Warehouse; subLocation: string; createdBy?: string; userId: string }) {
-  const actor = await requireWarehousePermission(input.userId, 'inventory:manage', input.location);
+export async function saveInventoryItem(input: { id?: string; name: string; code: string; category: string; description?: string; unit: string; quantity: number; reorderLevel: number; locationId: string; subLocationId: string; createdBy?: string; userId: string }) {
+  const actor = await requirePermission(input.userId, 'inventory:manage');
   const value = inventoryStockRowSchema.parse(input);
-  if (!stockSubLocationsForRole(actor.role, value.location).includes(value.subLocation)) {
-    throw new Error('Select a stock sub-location authorized for your role and warehouse.');
-  }
   return prisma.$transaction(async tx => {
+    const { location, subLocation } = await resolveStockLocation(tx, actor.role, value.locationId, value.subLocationId);
     const item = input.id
       ? await tx.item.update({ where: { id: input.id }, data: { name: value.name, code: value.code, category: value.category, description: input.description, unit: value.unit } })
       : await tx.item.create({ data: { name: value.name, code: value.code, category: value.category, description: input.description, unit: value.unit } });
-    const existingStock = await tx.warehouseStock.findUnique({ where: { itemId_warehouse: { itemId: item.id, warehouse: value.location } } });
+    const existingStock = await tx.warehouseStock.findUnique({ where: { itemId_subLocationId: { itemId: item.id, subLocationId: subLocation.id } } });
     const previousQuantity = existingStock ? Number(existingStock.quantity) : 0;
     const stock = await tx.warehouseStock.upsert({
-      where: { itemId_warehouse: { itemId: item.id, warehouse: value.location } },
-      update: { quantity: value.quantity, minStockLevel: value.reorderLevel, subLocation: value.subLocation },
-      create: { itemId: item.id, warehouse: value.location, subLocation: value.subLocation, quantity: value.quantity, minStockLevel: value.reorderLevel },
+      where: { itemId_subLocationId: { itemId: item.id, subLocationId: subLocation.id } },
+      update: { quantity: value.quantity, minStockLevel: value.reorderLevel, warehouse: location.warehouse, subLocation: subLocation.name },
+      create: { itemId: item.id, warehouse: location.warehouse, subLocationId: subLocation.id, subLocation: subLocation.name, quantity: value.quantity, minStockLevel: value.reorderLevel },
+      include: { subLocationRef: { include: { location: true } } },
     });
     const quantityChange = value.quantity - previousQuantity;
     if (quantityChange !== 0) {
       await tx.stockMovement.create({
         data: {
           itemId: item.id,
-          warehouse: value.location,
+          warehouse: location.warehouse,
           quantity: quantityChange,
           quantityAfter: stock.quantity,
           type: quantityChange > 0 ? 'RESTOCK' : 'ADJUSTMENT',
           referenceId: item.code,
           referenceType: quantityChange > 0 ? 'RESTOCK' : 'ADJUSTMENT',
           createdBy: actor.name,
-          remarks: `Inventory quantity initialized or manually adjusted at ${value.subLocation}.`,
+          remarks: `Inventory quantity initialized or manually adjusted at ${location.name} · ${subLocation.name}.`,
         },
       });
     }
@@ -271,6 +357,11 @@ export async function bulkCreateInventoryItems(input: { rows: unknown[]; userId:
   const errors: Array<{ row: number; message: string }> = [];
   const validRows: Array<{ row: number; value: BulkStockRow }> = [];
   const seenCodes = new Set<string>();
+  const locations = await prisma.location.findMany({
+    where: { isActive: true },
+    include: { subLocations: { where: { isActive: true } } },
+  });
+  const locationById = new Map(locations.map(location => [location.id, location]));
   input.rows.forEach((rawValue, index) => {
     const rowNumber = index + 1;
     const parsed = inventoryStockRowSchema.safeParse(rawValue);
@@ -279,13 +370,11 @@ export async function bulkCreateInventoryItems(input: { rows: unknown[]; userId:
       return;
     }
     const value = parsed.data;
+    const location = locationById.get(value.locationId);
+    const subLocation = location?.subLocations.find(entry => entry.id === value.subLocationId);
     const restrictedWarehouse = warehouseForRole(actor.role);
-    if (restrictedWarehouse && value.location !== restrictedWarehouse) {
-      errors.push({ row: rowNumber, message: 'Warehouse is outside your role assignment.' });
-      return;
-    }
-    if (!stockSubLocationsForRole(actor.role, value.location).includes(value.subLocation)) {
-      errors.push({ row: rowNumber, message: 'Sub-location is not authorized for this role and warehouse.' });
+    if (!location || !subLocation || (restrictedWarehouse && location.warehouse !== restrictedWarehouse)) {
+      errors.push({ row: rowNumber, message: 'Location or sub-location is not authorized for this role.' });
       return;
     }
     const normalizedCode = value.code.toLocaleLowerCase();
@@ -313,11 +402,13 @@ export async function bulkCreateInventoryItems(input: { rows: unknown[]; userId:
       const item = await tx.item.create({
         data: { name: value.name, code: value.code, category: value.category, unit: value.unit },
       });
+      const { location, subLocation } = await resolveStockLocation(tx, actor.role, value.locationId, value.subLocationId);
       const stock = await tx.warehouseStock.create({
         data: {
           itemId: item.id,
-          warehouse: value.location,
-          subLocation: value.subLocation,
+          warehouse: location.warehouse,
+          subLocationId: subLocation.id,
+          subLocation: subLocation.name,
           quantity: value.quantity,
           minStockLevel: value.reorderLevel,
         },
@@ -326,14 +417,14 @@ export async function bulkCreateInventoryItems(input: { rows: unknown[]; userId:
         await tx.stockMovement.create({
           data: {
             itemId: item.id,
-            warehouse: value.location,
+            warehouse: location.warehouse,
             quantity: value.quantity,
             quantityAfter: stock.quantity,
             type: 'RESTOCK',
             referenceId: item.code,
             referenceType: 'RESTOCK',
             createdBy: actor.name,
-            remarks: `Initial bulk stock entry at ${value.subLocation}.`,
+            remarks: `Initial bulk stock entry at ${location.name} · ${subLocation.name}.`,
           },
         });
       }
@@ -344,15 +435,18 @@ export async function bulkCreateInventoryItems(input: { rows: unknown[]; userId:
   return { createdCount: createdItems.length, errors, items: createdItems };
 }
 
-export async function restockInventory(input: { itemId: string; warehouse: Warehouse; subLocation: string; quantity: number; documentNumber: string; supplier: string; remarks?: string; createdBy: string; userId: string }) {
-  const actor = await requireWarehousePermission(input.userId, 'inventory:manage', input.warehouse);
-  if (!stockSubLocationsForRole(actor.role, input.warehouse).includes(input.subLocation)) {
-    throw new Error('Sub-location is not authorized for this role and warehouse.');
-  }
+export async function restockInventory(input: { itemId: string; locationId: string; subLocationId: string; quantity: number; documentNumber: string; supplier: string; remarks?: string; createdBy: string; userId: string }) {
+  const actor = await requirePermission(input.userId, 'inventory:manage');
   return prisma.$transaction(async tx => {
     if (!Number.isFinite(input.quantity) || input.quantity <= 0) throw new Error('Restock quantity must be greater than zero.');
-    const stock = await tx.warehouseStock.upsert({ where: { itemId_warehouse: { itemId: input.itemId, warehouse: input.warehouse } }, update: { quantity: { increment: input.quantity }, subLocation: input.subLocation }, create: { itemId: input.itemId, warehouse: input.warehouse, subLocation: input.subLocation, quantity: input.quantity, minStockLevel: 5 } });
-    await tx.stockMovement.create({ data: { itemId: input.itemId, warehouse: input.warehouse, quantity: input.quantity, quantityAfter: stock.quantity, type: 'RESTOCK', referenceId: input.documentNumber, referenceType: 'RESTOCK', createdBy: actor.name, documentNumber: input.documentNumber, supplier: input.supplier, remarks: input.remarks } });
+    const { location, subLocation } = await resolveStockLocation(tx, actor.role, input.locationId, input.subLocationId);
+    const stock = await tx.warehouseStock.upsert({
+      where: { itemId_subLocationId: { itemId: input.itemId, subLocationId: subLocation.id } },
+      update: { quantity: { increment: input.quantity }, subLocation: subLocation.name },
+      create: { itemId: input.itemId, warehouse: location.warehouse, subLocationId: subLocation.id, subLocation: subLocation.name, quantity: input.quantity, minStockLevel: 5 },
+      include: { subLocationRef: { include: { location: true } } },
+    });
+    await tx.stockMovement.create({ data: { itemId: input.itemId, warehouse: location.warehouse, quantity: input.quantity, quantityAfter: stock.quantity, type: 'RESTOCK', referenceId: input.documentNumber, referenceType: 'RESTOCK', createdBy: actor.name, documentNumber: input.documentNumber, supplier: input.supplier, remarks: input.remarks } });
     return stockDto(stock);
   });
 }
@@ -420,7 +514,16 @@ export async function getMRSFormData(userId: string) {
       orderBy: { name: 'asc' },
     }),
     prisma.warehouseStock.findMany({
-      select: { id: true, itemId: true, warehouse: true, quantity: true, minStockLevel: true },
+      select: {
+        id: true,
+        itemId: true,
+        warehouse: true,
+        subLocation: true,
+        subLocationId: true,
+        quantity: true,
+        minStockLevel: true,
+        subLocationRef: { select: { id: true, locationId: true, name: true, location: { select: { name: true } } } },
+      },
     }),
     prisma.workOrder.findMany({
       orderBy: { createdAt: 'desc' },
@@ -786,42 +889,40 @@ export async function issueMRS(mrsId: string, warehouse: Warehouse, userId: stri
       requestedByItemId.set(itemId, (requestedByItemId.get(itemId) || 0) + quantity);
     }
 
-    const stockByItemId = new Map<string, { id: string; quantity: number }>();
+    const stockByItemId = new Map<string, Array<{ id: string; quantity: Prisma.Decimal }>>();
     for (const [itemId, requestedQuantity] of requestedByItemId) {
-      const stock = await tx.warehouseStock.findUnique({ where: { itemId_warehouse: { itemId, warehouse } } });
-      if (!stock || Number(stock.quantity) < requestedQuantity) throw new Error(`Insufficient stock for item ${itemId}.`);
-      stockByItemId.set(itemId, { id: stock.id, quantity: Number(stock.quantity) });
+      const stocks = await tx.warehouseStock.findMany({
+        where: { itemId, warehouse, quantity: { gt: 0 } },
+        orderBy: [{ updatedAt: 'asc' }, { id: 'asc' }],
+      });
+      if (stocks.reduce((total, stock) => total + Number(stock.quantity), 0) < requestedQuantity) throw new Error(`Insufficient stock for item ${itemId}.`);
+      stockByItemId.set(itemId, stocks);
     }
 
-    let movementCount = 0;
-    for (const { item, itemId, quantity } of inventoryItems) {
-      const stock = stockByItemId.get(itemId);
-      if (!stock) throw new Error(`Stock record not found for item ${itemId}.`);
-      const updatedStock = await tx.warehouseStock.update({
-        where: { id: stock.id },
-        data: { quantity: { decrement: quantity } },
-      });
-      const movement = await tx.stockMovement.create({
-        data: {
+    for (const [itemId, quantity] of requestedByItemId) {
+      const stocks = stockByItemId.get(itemId);
+      if (!stocks) throw new Error(`Stock record not found for item ${itemId}.`);
+      const changes = await decrementStockAcrossLocations(tx, stocks, quantity);
+      for (const change of changes) {
+        await tx.stockMovement.create({
+          data: {
           itemId,
           warehouse,
-          quantity: -quantity,
-          quantityAfter: updatedStock.quantity,
+          quantity: -change.quantity,
+          quantityAfter: change.quantityAfter,
           type: 'ISSUANCE',
           referenceId: current.mrsNumber,
           referenceType: 'MRS',
           createdBy: user.name,
           documentNumber: current.mrsNumber,
           remarks: `Issued for ${current.mrsNumber}`,
-        },
-      });
-      if (!movement.id) throw new Error(`Unable to record stock movement for item ${itemId}.`);
-      movementCount += 1;
-      await tx.mRSItem.update({ where: { id: item.id }, data: { quantityIssued: quantity } });
+          },
+        });
+      }
     }
 
-    if (movementCount !== inventoryItems.length) {
-      throw new Error('Issuance was not completed because stock movement records could not be created.');
+    for (const { item, quantity } of inventoryItems) {
+      await tx.mRSItem.update({ where: { id: item.id }, data: { quantityIssued: quantity } });
     }
 
     for (const item of current.items.filter(item => !item.itemId)) await tx.mRSItem.update({ where: { id: item.id }, data: { quantityIssued: item.quantityApproved || item.quantityRequested } });
@@ -850,7 +951,7 @@ export async function getWorkOrderFormData(userId: string) {
   await requirePermission(userId, 'work-orders:create');
   const [items, stocks] = await Promise.all([
     prisma.item.findMany({ orderBy: { name: 'asc' } }),
-    prisma.warehouseStock.findMany(),
+    prisma.warehouseStock.findMany({ include: { subLocationRef: { include: { location: true } } } }),
   ]);
   return { items: items.map(itemDto), stocks: stocks.map(stockDto) };
 }
@@ -1071,7 +1172,7 @@ export async function getItemMovementHistory(itemId: string, pageNumber: number,
 export async function getReceivingData(userId: string) {
   await requirePermission(userId, 'receiving:view');
   const [receivings, items] = await Promise.all([prisma.receiving.findMany({ include: { items: { include: { item: { include: { stocks: true } } } }, attachments: { select: { id: true, type: true, fileName: true, mimeType: true } } }, orderBy: { receivedDate: 'desc' } }), prisma.item.findMany({ orderBy: { name: 'asc' } })]);
-  return { receivings: receivings.map((value: any): Receiving => ({ id: value.id, rrNumber: value.rrNumber, drNumber: value.drNumber, invoiceNumber: value.invoiceNumber, warehouse: value.warehouse, receivedBy: value.receivedBy, receivedDate: dateOnly(value.receivedDate), drFileUrl: value.drFileUrl || undefined, invoiceFileUrl: value.invoiceFileUrl || undefined, attachments: value.attachments, items: value.items?.map((item: any) => ({ id: item.id, receivingId: item.receivingId, itemId: item.itemId, qtyReceived: numberValue(item.qtyReceived), unitCost: numberValue(item.unitCost), category: item.item.category, reorderLevel: numberValue(item.item.stocks.find((stock: any) => stock.warehouse === value.warehouse)?.minStockLevel ?? 0), item: item.item ? { code: item.item.code, name: item.item.name, unit: item.item.unit } : undefined })) })) as Receiving[], items: items.map(itemDto) };
+  return { receivings: receivings.map((value: any): Receiving => ({ id: value.id, rrNumber: value.rrNumber, drNumber: value.drNumber, invoiceNumber: value.invoiceNumber, warehouse: value.warehouse, receivedBy: value.receivedBy, receivedDate: dateOnly(value.receivedDate), drFileUrl: value.drFileUrl || undefined, invoiceFileUrl: value.invoiceFileUrl || undefined, attachments: value.attachments, items: value.items?.map((item: any) => ({ id: item.id, receivingId: item.receivingId, itemId: item.itemId, qtyReceived: numberValue(item.qtyReceived), unitCost: numberValue(item.unitCost), category: item.item.category, reorderLevel: reorderLevelForWarehouse(item.item.stocks, value.warehouse), item: item.item ? { code: item.item.code, name: item.item.name, unit: item.item.unit } : undefined })) })) as Receiving[], items: items.map(itemDto) };
 }
 
 type ReceivingUpload = { fileName: string; mimeType: string; dataBase64: string };
@@ -1160,6 +1261,7 @@ export async function createReceiving(input: { drNumber: string; invoiceNumber: 
     const invoiceFile = decodeReceivingUpload(input.invoiceFile);
 
     const warehouse = input.warehouse;
+    const { subLocation } = await defaultStockLocation(tx, warehouse);
     const rrNumber = await allocateDocumentNumber(tx, 'RECEIVING');
     const receiving = await tx.receiving.create({
       data: {
@@ -1211,7 +1313,7 @@ export async function createReceiving(input: { drNumber: string; invoiceNumber: 
       });
 
       const stock = await tx.warehouseStock.upsert({
-        where: { itemId_warehouse: { itemId: item.id, warehouse } },
+        where: { itemId_subLocationId: { itemId: item.id, subLocationId: subLocation.id } },
         update: {
           quantity: { increment: quantity },
           minStockLevel: reorderLevel,
@@ -1219,6 +1321,8 @@ export async function createReceiving(input: { drNumber: string; invoiceNumber: 
         create: {
           itemId: item.id,
           warehouse,
+          subLocationId: subLocation.id,
+          subLocation: subLocation.name,
           quantity,
           minStockLevel: reorderLevel,
         },
@@ -1257,11 +1361,32 @@ export async function issueStock(input: { itemId: string; warehouse: Warehouse; 
   const actor = await requireWarehousePermission(input.userId, 'inventory:issue', input.warehouse);
   return prisma.$transaction(async tx => {
     if (!Number.isFinite(input.quantity) || input.quantity <= 0) throw new Error('Issuance quantity must be greater than zero.');
-    const current = await tx.warehouseStock.findUnique({ where: { itemId_warehouse: { itemId: input.itemId, warehouse: input.warehouse } } });
-    if (!current || Number(current.quantity) < input.quantity) throw new Error('Insufficient stock for this warehouse.');
-    const stock = await tx.warehouseStock.update({ where: { id: current.id }, data: { quantity: { decrement: input.quantity } } });
-    await tx.stockMovement.create({ data: { itemId: input.itemId, warehouse: input.warehouse, quantity: -input.quantity, quantityAfter: stock.quantity, type: 'ISSUANCE', referenceId: input.referenceId, referenceType: input.referenceType, createdBy: actor.name, remarks: input.remarks } });
-    return stockDto(stock);
+    const stocks = await tx.warehouseStock.findMany({
+      where: { itemId: input.itemId, warehouse: input.warehouse, quantity: { gt: 0 } },
+      orderBy: [{ updatedAt: 'asc' }, { id: 'asc' }],
+    });
+    if (stocks.reduce((total, stock) => total + Number(stock.quantity), 0) < input.quantity) throw new Error('Insufficient stock for this warehouse.');
+    const changes = await decrementStockAcrossLocations(tx, stocks, input.quantity);
+    for (const change of changes) {
+      await tx.stockMovement.create({
+        data: {
+          itemId: input.itemId,
+          warehouse: input.warehouse,
+          quantity: -change.quantity,
+          quantityAfter: change.quantityAfter,
+          type: 'ISSUANCE',
+          referenceId: input.referenceId,
+          referenceType: input.referenceType,
+          createdBy: actor.name,
+          remarks: input.remarks,
+        },
+      });
+    }
+    return tx.warehouseStock.findFirstOrThrow({
+      where: { itemId: input.itemId, warehouse: input.warehouse },
+      include: { subLocationRef: { include: { location: true } } },
+      orderBy: { updatedAt: 'desc' },
+    }).then(stockDto);
   });
 }
 
@@ -1283,14 +1408,19 @@ export async function createStockTransfer(input: {
       if (!item.unit.trim()) throw new Error('A unit is required for every transfer item.');
       quantityByItem.set(item.itemId, (quantityByItem.get(item.itemId) || 0) + item.quantity);
     }
-    const sourceStocks = new Map<string, { id: string; quantity: number }>();
+    const sourceStocks = new Map<string, Array<{ id: string; quantity: Prisma.Decimal }>>();
     for (const [itemId, quantity] of quantityByItem) {
-      const stock = await tx.warehouseStock.findUnique({ where: { itemId_warehouse: { itemId, warehouse: input.transferredFrom } } });
-      if (!stock || Number(stock.quantity) < quantity) {
-        throw new Error(`Insufficient source stock for item ${itemId}. Available: ${Number(stock?.quantity || 0)}; requested: ${quantity}.`);
+      const stocks = await tx.warehouseStock.findMany({
+        where: { itemId, warehouse: input.transferredFrom, quantity: { gt: 0 } },
+        orderBy: [{ updatedAt: 'asc' }, { id: 'asc' }],
+      });
+      const available = stocks.reduce((total, stock) => total + Number(stock.quantity), 0);
+      if (available < quantity) {
+        throw new Error(`Insufficient source stock for item ${itemId}. Available: ${available}; requested: ${quantity}.`);
       }
-      sourceStocks.set(itemId, { id: stock.id, quantity: Number(stock.quantity) });
+      sourceStocks.set(itemId, stocks);
     }
+    const { location: destinationLocation, subLocation: destinationSubLocation } = await defaultStockLocation(tx, input.transferredTo);
     const transfer = await tx.stockTransfer.create({ data: {
       transferNo: input.transferNo.trim(), mrsNo: input.mrsNo || null, prPoNo: input.prPoNo || null, mirrNo: input.mirrNo || null,
       transferredFrom: input.transferredFrom, transferredTo: input.transferredTo, dateTransferred: new Date(input.dateTransferred),
@@ -1301,12 +1431,44 @@ export async function createStockTransfer(input: {
     for (const [itemId, quantity] of quantityByItem) {
       const source = sourceStocks.get(itemId);
       if (!source) throw new Error(`Source stock record not found for item ${itemId}.`);
-      const sourceAfter = await tx.warehouseStock.update({ where: { id: source.id }, data: { quantity: { decrement: quantity } } });
-      const destination = await tx.warehouseStock.upsert({ where: { itemId_warehouse: { itemId, warehouse: input.transferredTo } }, update: { quantity: { increment: quantity } }, create: { itemId, warehouse: input.transferredTo, quantity, minStockLevel: 5 } });
-      await tx.stockMovement.createMany({ data: [
-        { itemId, warehouse: input.transferredFrom, quantity: -quantity, quantityAfter: sourceAfter.quantity, type: 'TRANSFER', referenceId: transfer.transferNo, referenceType: 'TRANSFER', createdBy: actor.name, documentNumber: transfer.transferNo, remarks: `Transferred to ${input.transferredTo}` },
-        { itemId, warehouse: input.transferredTo, quantity, quantityAfter: destination.quantity, type: 'TRANSFER', referenceId: transfer.transferNo, referenceType: 'TRANSFER', createdBy: actor.name, documentNumber: transfer.transferNo, remarks: `Transferred from ${input.transferredFrom}` },
-      ] });
+      const sourceChanges = await decrementStockAcrossLocations(tx, source, quantity);
+      const destination = await tx.warehouseStock.upsert({
+        where: { itemId_subLocationId: { itemId, subLocationId: destinationSubLocation.id } },
+        update: { quantity: { increment: quantity } },
+        create: {
+          itemId,
+          warehouse: destinationLocation.warehouse,
+          subLocationId: destinationSubLocation.id,
+          subLocation: destinationSubLocation.name,
+          quantity,
+          minStockLevel: 5,
+        },
+      });
+      const movementRows = sourceChanges.map(change => ({
+        itemId,
+        warehouse: input.transferredFrom,
+        quantity: -change.quantity,
+        quantityAfter: change.quantityAfter,
+        type: 'TRANSFER' as const,
+        referenceId: transfer.transferNo,
+        referenceType: 'TRANSFER',
+        createdBy: actor.name,
+        documentNumber: transfer.transferNo,
+        remarks: `Transferred to ${input.transferredTo}`,
+      }));
+      movementRows.push({
+        itemId,
+        warehouse: input.transferredTo,
+        quantity,
+        quantityAfter: destination.quantity,
+        type: 'TRANSFER',
+        referenceId: transfer.transferNo,
+        referenceType: 'TRANSFER',
+        createdBy: actor.name,
+        documentNumber: transfer.transferNo,
+        remarks: `Transferred from ${input.transferredFrom} to ${destinationLocation.name} · ${destinationSubLocation.name}`,
+      });
+      await tx.stockMovement.createMany({ data: movementRows });
     }
     return transfer.transferNo;
   });
@@ -1411,7 +1573,7 @@ export async function getInventoryListPage(input: ListPageInput & { warehouse?: 
     ] } } : {}),
   };
   const [values, total] = await Promise.all([
-    prisma.warehouseStock.findMany({ where, include: { item: true }, orderBy: [{ item: { name: 'asc' } }, { warehouse: 'asc' }], skip: (page - 1) * listPageSize, take: listPageSize }),
+    prisma.warehouseStock.findMany({ where, include: { item: true, subLocationRef: { include: { location: true } } }, orderBy: [{ item: { name: 'asc' } }, { warehouse: 'asc' }, { subLocation: 'asc' }], skip: (page - 1) * listPageSize, take: listPageSize }),
     prisma.warehouseStock.count({ where }),
   ]);
   const rows = values.map(value => ({ item: itemDto(value.item), stock: stockDto(value) }));
@@ -1477,7 +1639,7 @@ export async function getReceivingListPage(input: ListPageInput, userId: string)
       qtyReceived: numberValue(item.qtyReceived),
       unitCost: numberValue(item.unitCost),
       category: item.item.category,
-      reorderLevel: numberValue(item.item.stocks.find((stock: any) => stock.warehouse === value.warehouse)?.minStockLevel ?? 0),
+      reorderLevel: reorderLevelForWarehouse(item.item.stocks, value.warehouse),
       item: { code: item.item.code, name: item.item.name, unit: item.item.unit },
     })),
   }));

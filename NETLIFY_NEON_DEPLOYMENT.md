@@ -14,21 +14,20 @@ The local `.env.example` shows the expected connection-string format. Do not com
 
 ## Initialize the Neon schema
 
-The current project uses `prisma db push` and does not have a Prisma migration history. The supplied MySQL export was first validated on an isolated Neon branch, then imported into production after confirming the production branch was empty. The import contained 608 rows across 18 tables; the importer verified the row counts and database relations. The source MySQL database was not changed.
+The supplied MySQL export was first validated on an isolated Neon branch, then imported into production after confirming the production branch was empty. The import contained 608 rows across 18 tables; the importer verified the row counts and database relations. The source MySQL database was not changed.
 
 The importer is [scripts/migrate-mysql-dump-to-neon.mjs](./scripts/migrate-mysql-dump-to-neon.mjs). Production imports require an explicit `--confirm-production-import` flag and are refused if any target table already contains records.
 
-For future schema changes, verify the target branch and have a backup/rollback plan before applying schema changes:
+The checked-in [Locations migration](./prisma/migrations/20261203_settings_locations/migration.sql) creates saved main/sub-location tables and links existing warehouse stock rows to their current sub-locations. On an existing ERP database, take and verify a backup, test this migration on a Neon branch, then apply it with the direct `DATABASE_URL_UNPOOLED` connection:
 
 ```bash
-pnpm install --frozen-lockfile
+pnpm run db:migrate
 pnpm run db:generate
-pnpm run db:push
 ```
 
-Do not run `db:push` as part of a Netlify build or against the existing MySQL database. The Neon production database now contains the imported snapshot; the MySQL source remains unchanged.
+For a brand-new empty database, initialize the complete schema with `pnpm run db:push` instead; do not run the existing-database migration on an empty schema. Do not run either schema command as part of a Netlify build or against the existing MySQL database.
 
-The Prisma schema already uses unique indexes for Work Order numbers, MRS numbers, and item codes. It also defines indexes for Work Order status/date, MRS status/date and Work Order links, stock by warehouse/item, and Stock Movement item/warehouse/type/date queries. Prisma's `warehouse` field is an enum, not a `warehouseId`. Apply any new or changed schema indexes to a reviewed Neon branch first; only push them to production after confirming the generated schema diff and planning the deployment.
+Apply future schema changes to a reviewed Neon branch first; only migrate production after confirming the generated schema diff and planning the deployment.
 
 ## Deploy on Netlify
 

@@ -8,6 +8,7 @@
     "start": "next start",
     "lint": "next lint",
     "db:generate": "prisma generate",
+    "db:migrate": "prisma migrate deploy",
     "db:push": "prisma db push",
     "db:test": "node scripts/test-db.mjs",
     "db:seed": "node scripts/seed-super-admin.mjs",

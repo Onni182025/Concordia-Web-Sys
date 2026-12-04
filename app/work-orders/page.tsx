@@ -320,10 +320,10 @@ export default function WorkOrdersPage() {
                       </SelectTrigger>
                       <SelectContent>
                         {items.map(item => {
-                          const stock = stocks.find(s => s.itemId === item.id && s.warehouse === selectedWarehouse);
+                          const available = stocks.filter(s => s.itemId === item.id && s.warehouse === selectedWarehouse).reduce((total, stock) => total + stock.quantity, 0);
                           return (
                             <SelectItem key={item.id} value={item.id}>
-                              {item.name} ({item.code}) - Stock: {stock ? stock.quantity : 0} {item.unit}
+                              {item.name} ({item.code}) - Stock: {available} {item.unit}
                             </SelectItem>
                           );
                         })}
@@ -357,8 +357,7 @@ export default function WorkOrdersPage() {
                     <TableBody>
                       {woItems.map((woItem, idx) => {
                         const item = items.find(i => i.id === woItem.itemId);
-                        const stock = stocks.find(s => s.itemId === woItem.itemId && s.warehouse === selectedWarehouse);
-                        const available = stock ? stock.quantity : 0;
+                        const available = stocks.filter(s => s.itemId === woItem.itemId && s.warehouse === selectedWarehouse).reduce((total, stock) => total + stock.quantity, 0);
                         const isSufficient = available >= woItem.quantityNeeded;
 
                         return (

@@ -6,7 +6,7 @@ import { usePathname } from 'next/navigation';
 import { useEffect, useState, type ReactElement } from 'react';
 import { useAuth } from '@/hooks/use-auth';
 import { cn } from '@/lib/utils';
-import { can, type Permission } from '@/lib/rbac';
+import { can, canAccessSettings, type Permission } from '@/lib/rbac';
 import {
   LayoutDashboard,
   FileText,
@@ -256,7 +256,7 @@ export default function Sidebar() {
             {!collapsed && <span>Collapse sidebar</span>}
           </button>
         </SidebarTooltip>
-        {user && (user.role === 'SUPER_ADMIN' || can(user.role, 'settings:manage', user.permissions)) && (
+        {user && canAccessSettings(user.role) && (
           <SidebarTooltip collapsed={collapsed} label="Settings">
             <Link
               href="/settings"
@@ -264,7 +264,7 @@ export default function Sidebar() {
               className={cn(
                 'flex w-full items-center rounded-lg py-2.5 text-sm font-medium transition-colors',
                 collapsed ? 'justify-center px-2' : 'gap-3 px-3',
-                pathname === '/settings'
+                pathname.startsWith('/settings')
                   ? 'bg-emerald-600 text-white'
                   : 'text-neutral-400 hover:bg-emerald-950 hover:text-emerald-100 focus-visible:bg-emerald-950 focus-visible:text-emerald-100',
               )}

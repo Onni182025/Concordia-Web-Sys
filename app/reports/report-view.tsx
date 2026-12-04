@@ -20,6 +20,10 @@ type ReportViewProps = {
 
 const PAGE_SIZE = 20;
 
+function todayDate(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
 function displayValue(key: string, value: ReportRowValue): string {
   if (value === null || value === undefined || value === '') return '-';
   if (key === 'date' && typeof value === 'string') {
@@ -45,7 +49,11 @@ function csvCell(value: ReportRowValue): string {
 export default function ReportView({ report }: ReportViewProps) {
   const { user } = useAuth();
   const definition = reportDefinitions[report];
-  const [filters, setFilters] = useState<ReportFilters>({});
+  const [filters, setFilters] = useState<ReportFilters>(() => {
+    if (report !== 'stock-inventory') return {};
+    const today = todayDate();
+    return { from: today, to: today };
+  });
   const [rows, setRows] = useState<ReportRow[]>([]);
   const [totalRows, setTotalRows] = useState(0);
   const [page, setPage] = useState(1);
@@ -90,6 +98,26 @@ export default function ReportView({ report }: ReportViewProps) {
     setPage(1);
   };
 
+  const updateInventoryDate = (key: 'from' | 'to', value: string) => {
+    setFilters(current => {
+      const next = { ...current, [key]: value };
+      if (key === 'from' && value && next.to && value > next.to) next.to = value;
+      if (key === 'to' && value && next.from && value < next.from) next.to = next.from;
+      return next;
+    });
+    setPage(1);
+  };
+
+  const clearFilters = () => {
+    if (report === 'stock-inventory') {
+      const today = todayDate();
+      setFilters({ from: today, to: today });
+    } else {
+      setFilters({});
+    }
+    setPage(1);
+  };
+
   const getAllRows = async () => {
     if (!user?.id) return [];
     const firstPage = await getReportData(report, filters, user.id, 1);
@@ -107,7 +135,7 @@ export default function ReportView({ report }: ReportViewProps) {
     try {
       const allRows = await getAllRows();
       const csv = [
-        ...(report === 'stock-inventory' ? [csvCell(`Stock inventory as of ${reportDate || new Date().toISOString().slice(0, 10)}`)] : []),
+        ...(report === 'stock-inventory' ? [csvCell(`Inventory as of: ${inventoryDate}`)] : []),
         definition.columns.map(column => csvCell(column.label)).join(','),
         ...allRows.map(row => definition.columns.map(column => csvCell(row[column.key])).join(',')),
       ].join('\r\n');
@@ -115,7 +143,9 @@ export default function ReportView({ report }: ReportViewProps) {
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
-      link.download = `concordia-${report}-${new Date().toISOString().slice(0, 10)}.csv`;
+      const fileReportName = report === 'stock-inventory' ? 'daily-stock-report' : report;
+      const fileDate = report === 'stock-inventory' ? inventoryDate : todayDate();
+      link.download = `concordia-${fileReportName}-${fileDate}.csv`;
       document.body.appendChild(link);
       link.click();
       link.remove();
@@ -150,6 +180,11 @@ export default function ReportView({ report }: ReportViewProps) {
   const pageCount = Math.max(1, Math.ceil(totalRows / PAGE_SIZE));
   const firstRow = totalRows === 0 ? 0 : (page - 1) * PAGE_SIZE + 1;
   const lastRow = Math.min(page * PAGE_SIZE, totalRows);
+  const today = todayDate();
+  const inventoryDate = filters.to || reportDate || today;
+  const hasFiltersToClear = report === 'stock-inventory'
+    ? filters.from !== today || filters.to !== today || filters.warehouse !== undefined || filters.includeZero === true
+    : Object.keys(filters).length > 0;
 
   const showDateFilter = ['stock-movements', 'work-orders', 'mrs', 'issuance', 'receiving', 'stock-transfers'].includes(report);
   const showWarehouseFilter = ['stock-inventory', 'low-stock', 'stock-movements', 'issuance', 'receiving', 'stock-transfers'].includes(report);
@@ -182,7 +217,33 @@ export default function ReportView({ report }: ReportViewProps) {
           <CardDescription>Filters are applied on the server when the report refreshes.</CardDescription>
         </CardHeader>
         <CardContent className="flex flex-wrap items-center gap-3">
-          {showDateFilter && (
+          {report === 'stock-inventory' ? (
+            <>
+              <label className="flex items-center gap-2 text-sm text-neutral-600">
+                <span>From Date</span>
+                <Input
+                  aria-label="From Date"
+                  type="date"
+                  value={filters.from || ''}
+                  max={today}
+                  onChange={event => updateInventoryDate('from', event.target.value)}
+                  className="w-auto"
+                />
+              </label>
+              <label className="flex items-center gap-2 text-sm text-neutral-600">
+                <span>To Date</span>
+                <Input
+                  aria-label="To Date"
+                  type="date"
+                  value={filters.to || ''}
+                  min={filters.from}
+                  max={today}
+                  onChange={event => updateInventoryDate('to', event.target.value)}
+                  className="w-auto"
+                />
+              </label>
+            </>
+          ) : showDateFilter && (
             <>
               <label className="flex items-center gap-2 text-sm text-neutral-600">
                 <span>From</span>
@@ -277,7 +338,7 @@ export default function ReportView({ report }: ReportViewProps) {
             </Select>
           )}
 
-          <Button type="button" variant="ghost" onClick={() => { setFilters({}); setPage(1); }} disabled={Object.keys(filters).length === 0}>
+          <Button type="button" variant="ghost" onClick={clearFilters} disabled={!hasFiltersToClear}>
             <RefreshCw className="mr-2 h-4 w-4" />Clear filters
           </Button>
         </CardContent>
@@ -288,7 +349,7 @@ export default function ReportView({ report }: ReportViewProps) {
           <CardTitle className="text-base">{definition.title}</CardTitle>
           <CardDescription>
             {loading ? 'Loading report data…' : `${totalRows.toLocaleString()} record${totalRows === 1 ? '' : 's'}`}
-            {report === 'stock-inventory' && <span className="ml-2 font-medium text-neutral-700">· Inventory date: {reportDate || new Date().toISOString().slice(0, 10)} (current balance)</span>}
+            {report === 'stock-inventory' && <span className="ml-2 font-medium text-neutral-700">· Inventory as of: {inventoryDate}</span>}
           </CardDescription>
         </CardHeader>
         <CardContent className="p-0">
@@ -305,7 +366,7 @@ export default function ReportView({ report }: ReportViewProps) {
                 ) : error ? (
                   <TableRow><TableCell colSpan={definition.columns.length} className="py-10 text-center text-red-600">{error}</TableCell></TableRow>
                 ) : visibleRows.length === 0 ? (
-                  <TableRow><TableCell colSpan={definition.columns.length} className="py-10 text-center text-neutral-500">No records match this report and its filters.</TableCell></TableRow>
+                  <TableRow><TableCell colSpan={definition.columns.length} className="py-10 text-center text-neutral-500">{report === 'stock-inventory' ? 'No stock records match the selected date, warehouse, and quantity filters.' : 'No records match this report and its filters.'}</TableCell></TableRow>
                 ) : visibleRows.map((row, index) => (
                   <TableRow key={`${String(row[definition.columns[0].key] ?? 'row')}-${index}`}>
                     {definition.columns.map(column => (
