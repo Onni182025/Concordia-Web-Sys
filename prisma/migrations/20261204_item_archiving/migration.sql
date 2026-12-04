@@ -1,0 +1,4 @@
+CREATE TYPE "ItemStatus" AS ENUM ('ACTIVE', 'ARCHIVED');
+
+ALTER TABLE "Item"
+ADD COLUMN "status" "ItemStatus" NOT NULL DEFAULT 'ACTIVE';

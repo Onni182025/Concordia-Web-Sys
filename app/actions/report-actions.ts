@@ -117,6 +117,7 @@ export async function getReportData(
             SELECT
               item.code AS "itemCode",
               item.name,
+              item.status,
               item.category,
               current_stock."currentQuantity" - COALESCE(later_movements."quantityChange", 0) AS quantity,
               item.unit,
@@ -135,6 +136,7 @@ export async function getReportData(
           prisma.$queryRaw<Array<{
             itemCode: string;
             name: string;
+            status: 'ACTIVE' | 'ARCHIVED';
             category: string;
             quantity: unknown;
             unit: string;
@@ -143,7 +145,7 @@ export async function getReportData(
             location: string;
           }>>(Prisma.sql`
             ${stockBalanceCte}
-            SELECT "itemCode", name, category, quantity, unit, "reorderLevel", warehouse, location
+            SELECT "itemCode", name, status, category, quantity, unit, "reorderLevel", warehouse, location
             FROM balances
             WHERE ${balanceFilter}
             ORDER BY name ASC, warehouse ASC, "itemCode" ASC
@@ -159,7 +161,7 @@ export async function getReportData(
         return {
           rows: stocks.map(stock => ({
             itemCode: stock.itemCode,
-            name: stock.name,
+            name: `${stock.name}${stock.status === 'ARCHIVED' ? ' (Archived)' : ''}`,
             category: stock.category,
             quantity: n(stock.quantity),
             unit: stock.unit,
@@ -180,6 +182,7 @@ export async function getReportData(
         prisma.$queryRaw<Array<{
           code: string;
           name: string;
+          status: 'ACTIVE' | 'ARCHIVED';
           category: string;
           unit: string;
           quantity: unknown;
@@ -187,7 +190,7 @@ export async function getReportData(
           warehouse: Warehouse;
           subLocation: string;
         }>>(Prisma.sql`
-          SELECT i.code, i.name, i.category, i.unit, ws."quantity", ws."minStockLevel", ws."warehouse", ws."subLocation"
+          SELECT i.code, i.name, i.status, i.category, i.unit, ws."quantity", ws."minStockLevel", ws."warehouse", ws."subLocation"
           FROM "WarehouseStock" AS ws
           INNER JOIN "Item" AS i ON i.id = ws."itemId"
           WHERE ${lowStockWhere}
@@ -203,7 +206,7 @@ export async function getReportData(
       return {
         rows: relevantStocks.map(stock => ({
           itemCode: stock.code,
-          name: stock.name,
+          name: `${stock.name}${stock.status === 'ARCHIVED' ? ' (Archived)' : ''}`,
           category: stock.category,
           quantity: n(stock.quantity),
           unit: stock.unit,
@@ -236,7 +239,7 @@ export async function getReportData(
       return {
         rows: movements.map(movement => ({
           date: iso(movement.createdAt),
-          item: `${movement.item.code} - ${movement.item.name}`,
+          item: `${movement.item.code} - ${movement.item.name}${movement.item.status === 'ARCHIVED' ? ' (Archived)' : ''}`,
           warehouse: movement.warehouse === 'FARM' ? 'Farm Warehouse' : 'Engineering Warehouse',
           type: movement.type,
           quantity: n(movement.quantity),
@@ -361,7 +364,7 @@ export async function getReportData(
           date: iso(movement.createdAt),
           mrsNumber: movement.referenceId,
           itemCode: movement.item.code,
-          item: movement.item.name,
+          item: `${movement.item.name}${movement.item.status === 'ARCHIVED' ? ' (Archived)' : ''}`,
           warehouse: movement.warehouse === 'FARM' ? 'Farm Warehouse' : 'Engineering Warehouse',
           quantity: Math.abs(n(movement.quantity)),
           department: mrsByNumber.get(movement.referenceId) || '-',
@@ -428,7 +431,7 @@ export async function getReportData(
           transferredFrom: item.transfer.transferredFrom === 'FARM' ? 'Farm Warehouse' : 'Engineering Warehouse',
           transferredTo: item.transfer.transferredTo === 'FARM' ? 'Farm Warehouse' : 'Engineering Warehouse',
           itemCode: item.item.code,
-          item: item.item.name,
+          item: `${item.item.name}${item.item.status === 'ARCHIVED' ? ' (Archived)' : ''}`,
           quantity: n(item.quantity),
           performedBy: item.transfer.performedBy,
         })),

@@ -38,6 +38,11 @@ enum Warehouse {
   FARM
 }
 
+enum ItemStatus {
+  ACTIVE
+  ARCHIVED
+}
+
 enum RequestType {
   MRRF // Maintenance Repair Request Form
   EPRF // Engineering Project Request Form
@@ -193,6 +198,7 @@ model Item {
   description      String?
   category         String
   unit             String           // e.g., pcs, meters, sets
+  status           ItemStatus       @default(ACTIVE)
   stocks           WarehouseStock[]
   workOrderItems   WorkOrderItem[]
   mrsItems         MRSItem[]

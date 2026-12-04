@@ -41,7 +41,8 @@ export default function StockTransferDialog({ items, stocks, performedBy, userId
   const { fields, append, remove, replace } = useFieldArray({ control: form.control, name: 'items' });
   const source = form.watch('transferredFrom');
   const availableSourceItems = useMemo(() => items.filter(item =>
-    stocks.some(stock => stock.itemId === item.id && stock.warehouse === source && stock.quantity > 0),
+    item.status === 'ACTIVE'
+    && stocks.some(stock => stock.itemId === item.id && stock.warehouse === source && stock.quantity > 0),
   ), [items, source, stocks]);
 
   const selectItem = (index: number, value: string) => {

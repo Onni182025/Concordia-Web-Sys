@@ -1,7 +1,7 @@
 'use server';
 
 import { prisma } from '@/src/lib/prisma';
-import { can, canDisapproveRequest, canManageUser, warehouseForRole } from '@/lib/rbac';
+import { can, canDisapproveRequest, canManageUser, isSettingsAdministrator, warehouseForRole } from '@/lib/rbac';
 import { requireAuthenticatedUser, requirePermission, requireSettingsAdministrator, requireWarehousePermission } from '@/lib/rbac-server';
 import bcrypt from 'bcryptjs';
 import { Prisma, type DocumentSeriesType } from '@prisma/client';
@@ -16,7 +16,7 @@ const numberValue = (value: unknown) => Number(value);
 const reorderLevelForWarehouse = (stocks: Array<{ warehouse: Warehouse; minStockLevel: unknown }>, warehouse: Warehouse) =>
   stocks.filter(stock => stock.warehouse === warehouse).reduce((level, stock) => Math.max(level, numberValue(stock.minStockLevel)), 0);
 const userDto = (value: any): User => ({ ...value, createdAt: dateOnly(value.createdAt), password: undefined });
-const itemDto = (value: any): Item => ({ id: value.id, code: value.code, name: value.name, description: value.description || '', category: value.category, unit: value.unit });
+const itemDto = (value: any): Item => ({ id: value.id, code: value.code, name: value.name, description: value.description || '', category: value.category, unit: value.unit, status: value.status });
 const stockDto = (value: any): WarehouseStock => ({
   id: value.id,
   itemId: value.itemId,
@@ -28,7 +28,7 @@ const stockDto = (value: any): WarehouseStock => ({
   quantity: numberValue(value.quantity),
   minStockLevel: numberValue(value.minStockLevel),
 });
-const workOrderItemDto = (value: any): WorkOrderItem => ({ id: value.id, workOrderId: value.workOrderId, itemId: value.itemId, quantityNeeded: numberValue(value.quantityNeeded), quantityIssued: numberValue(value.quantityIssued), item: value.item ? { id: value.item.id, code: value.item.code, name: value.item.name, unit: value.item.unit } : undefined });
+const workOrderItemDto = (value: any): WorkOrderItem => ({ id: value.id, workOrderId: value.workOrderId, itemId: value.itemId, quantityNeeded: numberValue(value.quantityNeeded), quantityIssued: numberValue(value.quantityIssued), item: value.item ? { id: value.item.id, code: value.item.code, name: value.item.name, unit: value.item.unit, status: value.item.status } : undefined });
 const mrsItemDto = (value: any): MRSItem => ({ id: value.id, mrsId: value.mrsId, itemId: value.itemId || undefined, customItemName: value.customItemName || undefined, description: value.description || undefined, unit: value.unit || undefined, quantityRequested: numberValue(value.quantityRequested), quantityApproved: numberValue(value.quantityApproved), quantityIssued: numberValue(value.quantityIssued), purpose: value.purpose || undefined, notInInventory: value.notInInventory, purchaseRequestStatus: value.purchaseRequestStatus || undefined });
 const workOrderDto = (value: any): WorkOrder => ({ id: value.id, woNumber: value.woNumber, type: value.type, dateRequested: dateOnly(value.dateRequested), dateNeeded: dateOnly(value.dateNeeded), department: value.department, machineEquipment: value.machineEquipment, areaBuilding: value.areaBuilding, specification: value.specification, description: value.description, priority: value.priority, requestedBy: value.requestedBy, status: value.status, createdById: value.createdById, createdAt: dateOnly(value.createdAt), cancelledBy: value.cancelledBy || undefined, cancelledAt: value.cancelledAt?.toISOString(), cancelReason: value.cancelReason || undefined, editedBy: value.editedBy || undefined, editedAt: value.editedAt?.toISOString(), disapprovedBy: value.disapprovedBy || undefined, disapprovedAt: value.disapprovedAt?.toISOString(), disapproveReason: value.disapproveReason || undefined, items: value.items?.map(workOrderItemDto), ...(value.mrsList ? { mrsList: value.mrsList.map((mrs: any) => ({ id: mrs.id, mrsNumber: mrs.mrsNumber, status: mrs.status, dateRequested: dateOnly(mrs.dateRequested), createdAt: dateOnly(mrs.createdAt), itemCount: mrs.items.length, disapprovedBy: mrs.disapprovedBy || undefined, items: mrs.items.map((item: any) => ({ id: item.id, itemId: item.itemId || undefined, quantityRequested: numberValue(item.quantityRequested), quantityIssued: numberValue(item.quantityIssued) })) })) } : {}) });
 const mrsDto = (value: any): MRS => ({ id: value.id, mrsNumber: value.mrsNumber, workOrderId: value.workOrderId || undefined, purposeCategory: value.purposeCategory, department: value.department, dateRequested: dateOnly(value.dateRequested), dateNeeded: dateOnly(value.dateNeeded), requestedBy: value.requestedBy, preparedBy: value.preparedBy, status: value.status, createdById: value.createdById, createdAt: dateOnly(value.createdAt), cancelledBy: value.cancelledBy || undefined, cancelledAt: value.cancelledAt?.toISOString(), cancelReason: value.cancelReason || undefined, editedBy: value.editedBy || undefined, editedAt: value.editedAt?.toISOString(), disapprovedBy: value.disapprovedBy || undefined, disapprovedAt: value.disapprovedAt?.toISOString(), disapproveReason: value.disapproveReason || undefined, items: value.items?.map(mrsItemDto) });
@@ -50,6 +50,31 @@ async function writeAuditLog(
       entityId,
       details: details ? JSON.stringify(details) : undefined,
     },
+  });
+}
+
+async function assertActiveItems(tx: Prisma.TransactionClient, itemIds: string[]) {
+  const uniqueIds = [...new Set(itemIds)];
+  if (uniqueIds.length === 0) return;
+  const items = await tx.item.findMany({
+    where: { id: { in: uniqueIds } },
+    select: { id: true, code: true, status: true },
+  });
+  if (items.length !== uniqueIds.length) throw new Error('One or more selected inventory items no longer exist.');
+  const archived = items.filter(item => item.status !== 'ACTIVE');
+  if (archived.length > 0) {
+    throw new Error(`Archived items cannot be selected for new stock or requests: ${archived.map(item => item.code).join(', ')}.`);
+  }
+}
+
+function newlyAddedItemIds(itemIds: string[], existingItemIds: string[]) {
+  const remainingCounts = new Map<string, number>();
+  for (const id of existingItemIds) remainingCounts.set(id, (remainingCounts.get(id) || 0) + 1);
+  return itemIds.filter(id => {
+    const remaining = remainingCounts.get(id) || 0;
+    if (remaining === 0) return true;
+    remainingCounts.set(id, remaining - 1);
+    return false;
   });
 }
 
@@ -318,6 +343,11 @@ export async function saveInventoryItem(input: { id?: string; name: string; code
   const value = inventoryStockRowSchema.parse(input);
   return prisma.$transaction(async tx => {
     const { location, subLocation } = await resolveStockLocation(tx, actor.role, value.locationId, value.subLocationId);
+    if (input.id) {
+      const currentItem = await tx.item.findUnique({ where: { id: input.id }, select: { status: true } });
+      if (!currentItem) throw new Error('This inventory item no longer exists.');
+      if (currentItem.status === 'ARCHIVED') throw new Error('Archived items cannot be edited or restocked.');
+    }
     const item = input.id
       ? await tx.item.update({ where: { id: input.id }, data: { name: value.name, code: value.code, category: value.category, description: input.description, unit: value.unit } })
       : await tx.item.create({ data: { name: value.name, code: value.code, category: value.category, description: input.description, unit: value.unit } });
@@ -439,6 +469,7 @@ export async function restockInventory(input: { itemId: string; locationId: stri
   const actor = await requirePermission(input.userId, 'inventory:manage');
   return prisma.$transaction(async tx => {
     if (!Number.isFinite(input.quantity) || input.quantity <= 0) throw new Error('Restock quantity must be greater than zero.');
+    await assertActiveItems(tx, [input.itemId]);
     const { location, subLocation } = await resolveStockLocation(tx, actor.role, input.locationId, input.subLocationId);
     const stock = await tx.warehouseStock.upsert({
       where: { itemId_subLocationId: { itemId: input.itemId, subLocationId: subLocation.id } },
@@ -451,38 +482,64 @@ export async function restockInventory(input: { itemId: string; locationId: stri
   });
 }
 
-export async function deleteInventoryItem(itemId: string, userId: string) {
+export async function archiveInventoryItem(itemId: string, userId: string) {
   const actor = await requirePermission(userId, 'inventory:manage');
-  if (warehouseForRole(actor.role)) {
-    return { ok: false as const, error: 'Only users with access to both warehouses can delete an inventory item.' };
+  if (!isSettingsAdministrator(actor.role) && !warehouseForRole(actor.role)) {
+    throw new Error('Only warehouse users, Admin, and Super Admin can archive inventory items.');
+  }
+
+  return prisma.$transaction(async tx => {
+    const item = await tx.item.findUnique({ where: { id: itemId }, select: { id: true, code: true, name: true, status: true } });
+    if (!item) throw new Error('This inventory item no longer exists.');
+    if (item.status === 'ARCHIVED') throw new Error('This inventory item is already archived.');
+    await tx.item.update({ where: { id: itemId }, data: { status: 'ARCHIVED' } });
+    await writeAuditLog(tx, actor, 'ITEM_ARCHIVED', 'ITEM', item.id, { itemCode: item.code, itemName: item.name });
+    return { ok: true as const };
+  });
+}
+
+export async function forceDeleteInventoryItem(itemId: string, confirmationCode: string, userId: string) {
+  const actor = await requirePermission(userId, 'inventory:manage');
+  if (!isSettingsAdministrator(actor.role)) {
+    throw new Error('Only Admin and Super Admin can permanently delete inventory items.');
+  }
+  if (typeof confirmationCode !== 'string' || !confirmationCode.trim()) {
+    throw new Error('Type the item code to confirm permanent deletion.');
   }
 
   try {
     return await prisma.$transaction(async tx => {
       const item = await tx.item.findUnique({
         where: { id: itemId },
-        select: {
-          _count: {
-            select: {
-              workOrderItems: true,
-              mrsItems: true,
-              receivingItems: true,
-              movements: true,
-              transferItems: true,
-            },
-          },
-        },
+        include: { _count: { select: { receivingItems: true } } },
       });
       if (!item) return { ok: false as const, error: 'This inventory item no longer exists.' };
-
-      const linkedRecords = Object.values(item._count).reduce((total, count) => total + count, 0);
-      if (linkedRecords > 0) {
+      if (confirmationCode.trim() !== item.code) {
+        return { ok: false as const, error: 'The confirmation code does not match this item code.' };
+      }
+      if (item._count.receivingItems > 0) {
         return {
           ok: false as const,
-          error: 'This item is linked to existing inventory or request records and cannot be deleted without removing its history.',
+          error: 'This item is linked to a receiving report. Archive it instead to preserve receiving history.',
         };
       }
 
+      const [workOrderItems, mrsItems, transferItems, movements, stocks] = await Promise.all([
+        tx.workOrderItem.deleteMany({ where: { itemId } }),
+        tx.mRSItem.deleteMany({ where: { itemId } }),
+        tx.stockTransferItem.deleteMany({ where: { itemId } }),
+        tx.stockMovement.deleteMany({ where: { itemId } }),
+        tx.warehouseStock.deleteMany({ where: { itemId } }),
+      ]);
+      await writeAuditLog(tx, actor, 'ITEM_FORCE_DELETED', 'ITEM', item.id, {
+        itemCode: item.code,
+        itemName: item.name,
+        workOrderLinesRemoved: workOrderItems.count,
+        requisitionLinesRemoved: mrsItems.count,
+        transferLinesRemoved: transferItems.count,
+        movementsRemoved: movements.count,
+        stockBalancesRemoved: stocks.count,
+      });
       await tx.item.delete({ where: { id: itemId } });
       return { ok: true as const };
     });
@@ -490,7 +547,7 @@ export async function deleteInventoryItem(itemId: string, userId: string) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2003') {
       return {
         ok: false as const,
-        error: 'This item was linked to another record while deletion was in progress. Refresh the list and try again.',
+        error: 'A related business record prevents permanent deletion. Archive this item to preserve its history.',
       };
     }
     throw error;
@@ -510,10 +567,12 @@ export async function getMRSFormData(userId: string) {
   await requirePermission(userId, 'mrs:create');
   const [items, stocks, workOrders] = await Promise.all([
     prisma.item.findMany({
+      where: { status: 'ACTIVE' },
       select: { id: true, code: true, name: true, description: true, category: true, unit: true },
       orderBy: { name: 'asc' },
     }),
     prisma.warehouseStock.findMany({
+      where: { item: { status: 'ACTIVE' } },
       select: {
         id: true,
         itemId: true,
@@ -573,6 +632,7 @@ export async function createMRS(input: { workOrderId?: string; workOrderReferenc
   try {
     await requirePermission(input.createdById, 'mrs:create');
     return await prisma.$transaction(async tx => {
+      await assertActiveItems(tx, input.items.flatMap(item => item.itemId ? [item.itemId] : []));
       const workOrderReference = input.workOrderReference?.trim();
       const hasWorkOrderReference = input.workOrderReference !== undefined;
       const workOrder = hasWorkOrderReference
@@ -698,6 +758,10 @@ export async function updateMRS(input: MRSFormValues & { id: string; userId: str
     if (!current) throw new Error('This Stock Requisition Slip no longer exists.');
     const canRework = current.status === 'REJECTED' && Boolean(current.disapprovedBy) && !current.cancelledBy;
     if (current.status !== 'PENDING' && !canRework) throw new Error('Only pending or disapproved Stock Requisition Slips can be edited.');
+    await assertActiveItems(tx, newlyAddedItemIds(
+      values.items.flatMap(item => item.itemId ? [item.itemId] : []),
+      current.items.flatMap(item => item.itemId ? [item.itemId] : []),
+    ));
 
     const currentItemIds = current.items.map(item => item.id);
     if (currentItemIds.length > 0) {
@@ -879,6 +943,7 @@ export async function issueMRS(mrsId: string, warehouse: Warehouse, userId: stri
         itemId: item.itemId as string,
         quantity: Number(item.quantityApproved),
       }));
+    await assertActiveItems(tx, inventoryItems.map(item => item.itemId));
 
     if (inventoryItems.some(({ quantity }) => !Number.isFinite(quantity) || quantity <= 0)) {
       throw new Error('Every inventory item must have a positive approved quantity before issuance.');
@@ -950,8 +1015,8 @@ export async function issueMRS(mrsId: string, warehouse: Warehouse, userId: stri
 export async function getWorkOrderFormData(userId: string) {
   await requirePermission(userId, 'work-orders:create');
   const [items, stocks] = await Promise.all([
-    prisma.item.findMany({ orderBy: { name: 'asc' } }),
-    prisma.warehouseStock.findMany({ include: { subLocationRef: { include: { location: true } } } }),
+    prisma.item.findMany({ where: { status: 'ACTIVE' }, orderBy: { name: 'asc' } }),
+    prisma.warehouseStock.findMany({ where: { item: { status: 'ACTIVE' } }, include: { subLocationRef: { include: { location: true } } } }),
   ]);
   return { items: items.map(itemDto), stocks: stocks.map(stockDto) };
 }
@@ -960,6 +1025,7 @@ export async function createWorkOrder(input: { type: 'MRRF' | 'EPRF'; dateNeeded
   await requirePermission(input.createdById, 'work-orders:create');
   workOrderFormSchema.parse(input);
   return prisma.$transaction(async tx => {
+    await assertActiveItems(tx, input.items.map(item => item.itemId));
     const woNumber = await allocateDocumentNumber(tx, 'WORK_ORDER');
     const created = await tx.workOrder.create({ data: { woNumber, type: input.type, dateNeeded: new Date(input.dateNeeded), department: input.department.trim(), machineEquipment: input.machineEquipment.trim(), areaBuilding: input.areaBuilding.trim(), specification: input.specification, description: input.description, priority: input.priority, requestedBy: input.requestedBy.trim(), createdById: input.createdById, items: { create: input.items.map(item => ({ itemId: item.itemId, quantityNeeded: item.quantityNeeded })) } }, include: { items: true } });
     return workOrderDto(created);
@@ -975,6 +1041,10 @@ export async function updateWorkOrder(input: { id: string; userId: string; type:
       include: { items: true, mrsList: { where: { status: { not: 'REJECTED' } }, include: { items: true } } },
     });
     if (!current) throw new Error('This Job Order no longer exists.');
+    await assertActiveItems(tx, newlyAddedItemIds(
+      input.items.map(item => item.itemId),
+      current.items.map(item => item.itemId),
+    ));
     const canRework = current.status === 'REJECTED' && Boolean(current.disapprovedBy) && !current.cancelledBy;
     if (current.status !== 'PENDING' && current.status !== 'IN_PROGRESS' && !canRework) {
       throw new Error('Only pending, in-progress, or disapproved Job Orders can be edited. Approved, completed, and cancelled orders are locked.');
@@ -1042,7 +1112,7 @@ export async function updateWorkOrder(input: { id: string; userId: string; type:
         },
       },
       include: {
-        items: { include: { item: { select: { id: true, code: true, name: true, unit: true } } } },
+        items: { include: { item: { select: { id: true, code: true, name: true, unit: true, status: true } } } },
         mrsList: {
           include: { items: { select: { id: true, itemId: true, quantityRequested: true, quantityIssued: true } } },
           orderBy: { createdAt: 'desc' },
@@ -1084,7 +1154,7 @@ export async function updateWorkOrderStatus(id: string, status: WorkOrder['statu
       where: { id },
       data: { status },
       include: {
-        items: { include: { item: { select: { id: true, code: true, name: true, unit: true } } } },
+        items: { include: { item: { select: { id: true, code: true, name: true, unit: true, status: true } } } },
         mrsList: {
           include: { items: { select: { id: true, itemId: true, quantityRequested: true, quantityIssued: true } } },
           orderBy: { createdAt: 'desc' },
@@ -1108,7 +1178,7 @@ export async function disapproveWorkOrder(id: string, reason: string, userId: st
       where: { id },
       data: { status: 'REJECTED', disapprovedBy: actor.name, disapprovedAt: new Date(), disapproveReason: trimmedReason },
       include: {
-        items: { include: { item: { select: { id: true, code: true, name: true, unit: true } } } },
+        items: { include: { item: { select: { id: true, code: true, name: true, unit: true, status: true } } } },
         mrsList: {
           include: { items: { select: { id: true, itemId: true, quantityRequested: true, quantityIssued: true } } },
           orderBy: { createdAt: 'desc' },
@@ -1171,8 +1241,8 @@ export async function getItemMovementHistory(itemId: string, pageNumber: number,
 
 export async function getReceivingData(userId: string) {
   await requirePermission(userId, 'receiving:view');
-  const [receivings, items] = await Promise.all([prisma.receiving.findMany({ include: { items: { include: { item: { include: { stocks: true } } } }, attachments: { select: { id: true, type: true, fileName: true, mimeType: true } } }, orderBy: { receivedDate: 'desc' } }), prisma.item.findMany({ orderBy: { name: 'asc' } })]);
-  return { receivings: receivings.map((value: any): Receiving => ({ id: value.id, rrNumber: value.rrNumber, drNumber: value.drNumber, invoiceNumber: value.invoiceNumber, warehouse: value.warehouse, receivedBy: value.receivedBy, receivedDate: dateOnly(value.receivedDate), drFileUrl: value.drFileUrl || undefined, invoiceFileUrl: value.invoiceFileUrl || undefined, attachments: value.attachments, items: value.items?.map((item: any) => ({ id: item.id, receivingId: item.receivingId, itemId: item.itemId, qtyReceived: numberValue(item.qtyReceived), unitCost: numberValue(item.unitCost), category: item.item.category, reorderLevel: reorderLevelForWarehouse(item.item.stocks, value.warehouse), item: item.item ? { code: item.item.code, name: item.item.name, unit: item.item.unit } : undefined })) })) as Receiving[], items: items.map(itemDto) };
+  const [receivings, items] = await Promise.all([prisma.receiving.findMany({ include: { items: { include: { item: { include: { stocks: true } } } }, attachments: { select: { id: true, type: true, fileName: true, mimeType: true } } }, orderBy: { receivedDate: 'desc' } }), prisma.item.findMany({ where: { status: 'ACTIVE' }, orderBy: { name: 'asc' } })]);
+  return { receivings: receivings.map((value: any): Receiving => ({ id: value.id, rrNumber: value.rrNumber, drNumber: value.drNumber, invoiceNumber: value.invoiceNumber, warehouse: value.warehouse, receivedBy: value.receivedBy, receivedDate: dateOnly(value.receivedDate), drFileUrl: value.drFileUrl || undefined, invoiceFileUrl: value.invoiceFileUrl || undefined, attachments: value.attachments, items: value.items?.map((item: any) => ({ id: item.id, receivingId: item.receivingId, itemId: item.itemId, qtyReceived: numberValue(item.qtyReceived), unitCost: numberValue(item.unitCost), category: item.item.category, reorderLevel: reorderLevelForWarehouse(item.item.stocks, value.warehouse), item: item.item ? { code: item.item.code, name: item.item.name, unit: item.item.unit, status: item.item.status } : undefined })) })) as Receiving[], items: items.map(itemDto) };
 }
 
 type ReceivingUpload = { fileName: string; mimeType: string; dataBase64: string };
@@ -1311,6 +1381,9 @@ export async function createReceiving(input: { drNumber: string; invoiceNumber: 
           unit,
         },
       });
+      if (item.status === 'ARCHIVED') {
+        throw new Error(`Item ${itemCode} is archived and cannot receive new stock.`);
+      }
 
       const stock = await tx.warehouseStock.upsert({
         where: { itemId_subLocationId: { itemId: item.id, subLocationId: subLocation.id } },
@@ -1361,6 +1434,7 @@ export async function issueStock(input: { itemId: string; warehouse: Warehouse; 
   const actor = await requireWarehousePermission(input.userId, 'inventory:issue', input.warehouse);
   return prisma.$transaction(async tx => {
     if (!Number.isFinite(input.quantity) || input.quantity <= 0) throw new Error('Issuance quantity must be greater than zero.');
+    await assertActiveItems(tx, [input.itemId]);
     const stocks = await tx.warehouseStock.findMany({
       where: { itemId: input.itemId, warehouse: input.warehouse, quantity: { gt: 0 } },
       orderBy: [{ updatedAt: 'asc' }, { id: 'asc' }],
@@ -1408,6 +1482,7 @@ export async function createStockTransfer(input: {
       if (!item.unit.trim()) throw new Error('A unit is required for every transfer item.');
       quantityByItem.set(item.itemId, (quantityByItem.get(item.itemId) || 0) + item.quantity);
     }
+    await assertActiveItems(tx, [...quantityByItem.keys()]);
     const sourceStocks = new Map<string, Array<{ id: string; quantity: Prisma.Decimal }>>();
     for (const [itemId, quantity] of quantityByItem) {
       const stocks = await tx.warehouseStock.findMany({
@@ -1503,7 +1578,7 @@ export async function getWorkOrderListPage(input: ListPageInput, userId: string)
       where,
       include: {
         items: {
-          include: { item: { select: { id: true, code: true, name: true, unit: true } } },
+          include: { item: { select: { id: true, code: true, name: true, unit: true, status: true } } },
         },
         mrsList: {
           include: {
@@ -1640,10 +1715,10 @@ export async function getReceivingListPage(input: ListPageInput, userId: string)
       unitCost: numberValue(item.unitCost),
       category: item.item.category,
       reorderLevel: reorderLevelForWarehouse(item.item.stocks, value.warehouse),
-      item: { code: item.item.code, name: item.item.name, unit: item.item.unit },
+      item: { code: item.item.code, name: item.item.name, unit: item.item.unit, status: item.item.status },
     })),
   }));
-  return { ...pageResult(rows, total, page), items: (await prisma.item.findMany({ orderBy: { name: 'asc' } })).map(itemDto) };
+  return { ...pageResult(rows, total, page), items: (await prisma.item.findMany({ where: { status: 'ACTIVE' }, orderBy: { name: 'asc' } })).map(itemDto) };
 }
 
 type UserListInput = ListPageInput & { role?: User['role'] | 'ALL'; status?: 'ALL' | 'ACTIVE' | 'INACTIVE' };

@@ -50,7 +50,7 @@ export default function MovementsPage() {
           <Input type="date" value={filters.to} onChange={event => updateFilter('to', event.target.value)} />
           <Select value={filters.warehouse} onValueChange={value => updateFilter('warehouse', value)}><SelectTrigger><SelectValue placeholder="Warehouse" /></SelectTrigger><SelectContent><SelectItem value="ALL">All warehouses</SelectItem><SelectItem value="FARM">Farm Warehouse</SelectItem><SelectItem value="ENGINEERING">Engineering Warehouse</SelectItem></SelectContent></Select>
           <Select value={filters.type} onValueChange={value => updateFilter('type', value)}><SelectTrigger><SelectValue placeholder="Movement type" /></SelectTrigger><SelectContent><SelectItem value="ALL">All movement types</SelectItem><SelectItem value="RECEIVING">Receiving</SelectItem><SelectItem value="RESTOCK">Restock</SelectItem><SelectItem value="ISSUANCE">Issuance</SelectItem><SelectItem value="ADJUSTMENT">Adjustment</SelectItem><SelectItem value="TRANSFER">Transfer</SelectItem></SelectContent></Select>
-          <Select value={filters.itemId} onValueChange={value => updateFilter('itemId', value)}><SelectTrigger><SelectValue placeholder="Item" /></SelectTrigger><SelectContent><SelectItem value="ALL">All items</SelectItem>{items.map(item => <SelectItem key={item.id} value={item.id}>{item.code} - {item.name}</SelectItem>)}</SelectContent></Select>
+          <Select value={filters.itemId} onValueChange={value => updateFilter('itemId', value)}><SelectTrigger><SelectValue placeholder="Item" /></SelectTrigger><SelectContent><SelectItem value="ALL">All items</SelectItem>{items.map(item => <SelectItem key={item.id} value={item.id}>{item.code} - {item.name}{item.status === 'ARCHIVED' ? ' (Archived)' : ''}</SelectItem>)}</SelectContent></Select>
         </CardContent>
       </Card>
 
@@ -96,7 +96,7 @@ export default function MovementsPage() {
                   return (
                     <TableRow key={move.id}>
                       <TableCell className="text-neutral-500 text-xs">{new Date(move.createdAt).toLocaleString()}</TableCell>
-                      <TableCell><p className="font-bold text-neutral-700">{item?.code}</p><p className="text-xs text-neutral-500">{item?.name}</p></TableCell>
+                      <TableCell><p className="font-bold text-neutral-700">{item?.code}</p><p className="text-xs text-neutral-500">{item?.name}{item?.status === 'ARCHIVED' && <Badge className="ml-1 border border-amber-200 bg-amber-50 text-amber-800">Archived</Badge>}</p></TableCell>
                       <TableCell>
                         <Badge variant="outline" className={move.warehouse === 'FARM' ? 'border-blue-200 bg-blue-50 text-blue-700' : 'border-emerald-200 bg-emerald-50 text-emerald-700'}>{move.warehouse === 'FARM' ? 'Farm' : 'Engineering'}</Badge>
                       </TableCell>

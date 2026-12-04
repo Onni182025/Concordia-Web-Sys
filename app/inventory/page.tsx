@@ -2,10 +2,10 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { z } from 'zod';
-import { BarChart3, Boxes, Eye, Filter, LineChart as LineChartIcon, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
+import { Archive, BarChart3, Boxes, Eye, Filter, LineChart as LineChartIcon, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
 import { CartesianGrid, Line, LineChart, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis, Cell } from 'recharts';
 import type { InventoryLocation, Item, StockMovement, Warehouse, WarehouseStock } from '@/lib/erp-types';
-import { bulkCreateInventoryItems, deleteInventoryItem, getInventoryData, getInventoryListPage, getItemMovementHistory, restockInventory, saveInventoryItem } from '@/app/actions/erp-actions';
+import { archiveInventoryItem, bulkCreateInventoryItems, forceDeleteInventoryItem, getInventoryData, getInventoryListPage, getItemMovementHistory, restockInventory, saveInventoryItem } from '@/app/actions/erp-actions';
 import { getInventoryLocations } from '@/app/actions/location-actions';
 import { useAuth } from '@/hooks/use-auth';
 import { toast } from '@/hooks/use-toast';
@@ -51,7 +51,7 @@ const inventoryColumns: InventoryColumn[] = [
   { key: 'quantity', label: 'Quantity', value: row => String(row.stock.quantity) },
   { key: 'unit', label: 'Unit', value: row => row.item.unit },
   { key: 'reorderLevel', label: 'Reorder Level', value: row => String(row.stock.minStockLevel) },
-  { key: 'status', label: 'Status', value: row => row.stock.quantity <= row.stock.minStockLevel ? 'Low stock' : 'Healthy' },
+  { key: 'status', label: 'Status', value: row => row.item.status === 'ARCHIVED' ? 'Archived' : row.stock.quantity <= row.stock.minStockLevel ? 'Low stock' : 'Healthy' },
 ];
 
 const chartColors = ['#059669', '#2563eb', '#d97706', '#dc2626', '#7c3aed', '#0891b2'];
@@ -80,10 +80,16 @@ export default function InventoryPage() {
   const [listPage, setListPage] = useState(1);
   const [listTotal, setListTotal] = useState(0);
   const [columnFilters, setColumnFilters] = useState<Partial<Record<InventoryColumnKey, string[]>>>({});
+  const [archiveTarget, setArchiveTarget] = useState<Item | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<Item | null>(null);
+  const [confirmationCode, setConfirmationCode] = useState('');
+  const [isItemMutationPending, setIsItemMutationPending] = useState(false);
 
   const isAdmin = can(user?.role, 'inventory:manage', user?.permissions);
+  const isSystemAdmin = user?.role === 'ADMIN' || user?.role === 'SUPER_ADMIN';
   const canViewInventory = can(user?.role, 'inventory:view', user?.permissions);
   const restrictedLocation: Warehouse | null = warehouseForRole(user?.role);
+  const canArchiveItems = isSystemAdmin || Boolean(restrictedLocation);
   const visibleLocation = restrictedLocation || location;
   const refresh = useCallback(async () => {
     if (!user?.id || !canViewInventory) return;
@@ -96,12 +102,16 @@ export default function InventoryPage() {
 
   useEffect(() => { if (user?.id) void refresh(); }, [refresh, user?.id]);
 
-  useEffect(() => {
+  const reloadInventoryPage = useCallback(async () => {
     if (!user?.id || !canViewInventory) return;
-    getInventoryListPage({ page: listPage, search: query, warehouse: visibleLocation }, user.id)
-      .then(result => { setInventoryPageRows(result.rows); setListTotal(result.total); })
-      .catch(error => toast({ title: 'Unable to load stock items', description: error instanceof Error ? error.message : 'Database operation failed.', variant: 'destructive' }));
+    const result = await getInventoryListPage({ page: listPage, search: query, warehouse: visibleLocation }, user.id);
+    setInventoryPageRows(result.rows);
+    setListTotal(result.total);
   }, [canViewInventory, listPage, query, user?.id, visibleLocation]);
+
+  useEffect(() => {
+    void reloadInventoryPage().catch(error => toast({ title: 'Unable to load stock items', description: error instanceof Error ? error.message : 'Database operation failed.', variant: 'destructive' }));
+  }, [reloadInventoryPage]);
 
   useEffect(() => {
     if (modal !== 'view' || !selected) return;
@@ -266,25 +276,41 @@ export default function InventoryPage() {
     } catch (error) { toast({ title: 'Unable to restock', description: error instanceof Error ? error.message : 'Database operation failed.', variant: 'destructive' }); }
   };
 
-  const deleteItem = async (item: Item) => {
-    if (!isAdmin || !window.confirm(`Delete ${item.name} and its warehouse stock?`)) return;
+  const archiveItem = async () => {
+    if (!archiveTarget) return;
+    setIsItemMutationPending(true);
     try {
       if (!user) throw new Error('You must be signed in.');
-      const result = await deleteInventoryItem(item.id, user.id);
+      await archiveInventoryItem(archiveTarget.id, user.id);
+      await refresh();
+      await reloadInventoryPage();
+      toast({ title: 'Item archived', description: `${archiveTarget.code} is no longer available for new stock or requests.` });
+      setArchiveTarget(null);
+    } catch (error) {
+      toast({ title: 'Unable to archive item', description: error instanceof Error ? error.message : 'The item could not be archived.', variant: 'destructive' });
+    } finally {
+      setIsItemMutationPending(false);
+    }
+  };
+  const permanentlyDeleteItem = async () => {
+    if (!deleteTarget || !user) return;
+    setIsItemMutationPending(true);
+    try {
+      const result = await forceDeleteInventoryItem(deleteTarget.id, confirmationCode, user.id);
       if (!result.ok) {
-        toast({ title: 'Unable to delete item', description: result.error, variant: 'destructive' });
+        toast({ title: 'Unable to permanently delete item', description: result.error, variant: 'destructive' });
         return;
       }
       await refresh();
-    } catch {
-      toast({
-        title: 'Unable to delete item',
-        description: 'The item could not be deleted. Refresh the inventory and try again.',
-        variant: 'destructive',
-      });
-      return;
+      await reloadInventoryPage();
+      toast({ title: 'Item permanently deleted', description: `${deleteTarget.code} and its removable stock history were deleted.` });
+      setDeleteTarget(null);
+      setConfirmationCode('');
+    } catch (error) {
+      toast({ title: 'Unable to permanently delete item', description: error instanceof Error ? error.message : 'The item could not be deleted.', variant: 'destructive' });
+    } finally {
+      setIsItemMutationPending(false);
     }
-    toast({ title: 'Item deleted', description: `${item.name} was removed from inventory.` });
   };
   const totalIssuance = (itemId: string) => issuanceTotals[itemId] || 0;
   const selectableLocations = stockLocations.filter(location => !restrictedLocation || location.warehouse === restrictedLocation);
@@ -332,22 +358,23 @@ export default function InventoryPage() {
             ) : filteredRows.map(({ item, stock }) => (
               <TableRow key={stock.id}>
                 <TableCell className="font-mono text-sm">{item.code}</TableCell>
-                <TableCell className="font-semibold text-neutral-900">{item.name}</TableCell>
+                <TableCell className="font-semibold text-neutral-900">{item.name}{item.status === 'ARCHIVED' && <Badge className="ml-2 border border-amber-200 bg-amber-50 text-amber-800">Archived</Badge>}</TableCell>
                 <TableCell>{item.category}</TableCell>
                 <TableCell><Badge variant="outline" className={stock.warehouse === 'FARM' ? 'border-blue-200 bg-blue-50 text-blue-700' : 'border-emerald-200 bg-emerald-50 text-emerald-700'}>{stock.locationName}</Badge></TableCell>
                 <TableCell><Badge variant="outline" className="border-emerald-200 bg-emerald-50 text-emerald-800">{displaySubLocation(stock)}</Badge></TableCell>
                 <TableCell className="text-right font-semibold">{stock.quantity}</TableCell>
                 <TableCell>{item.unit}</TableCell>
                 <TableCell className="text-right text-neutral-500">{stock.minStockLevel}</TableCell>
-                <TableCell>{stock.quantity <= stock.minStockLevel ? <Badge className="bg-red-100 text-red-700">Low stock</Badge> : <Badge className="bg-emerald-100 text-emerald-700">Healthy</Badge>}</TableCell>
+                <TableCell>{item.status === 'ARCHIVED' ? <Badge className="border border-amber-200 bg-amber-50 text-amber-800">Archived</Badge> : stock.quantity <= stock.minStockLevel ? <Badge className="bg-red-100 text-red-700">Low stock</Badge> : <Badge className="bg-emerald-100 text-emerald-700">Healthy</Badge>}</TableCell>
                 <TableCell>
                   <div className="flex justify-end gap-1">
                     <Button variant="ghost" size="icon" title="View stock" onClick={() => openView(item)}><Eye className="h-4 w-4" /></Button>
-                    {isAdmin && <>
+                    {isAdmin && item.status === 'ACTIVE' && <>
                       <Button variant="ghost" size="icon" title="Edit item" onClick={() => openEdit(item, stock)}><Pencil className="h-4 w-4" /></Button>
                       <Button variant="ghost" size="icon" title="Restock" onClick={() => openRestock(item, stock)}><Plus className="h-4 w-4" /></Button>
-                      <Button variant="ghost" size="icon" title="Delete item" onClick={() => deleteItem(item)}><Trash2 className="h-4 w-4 text-red-600" /></Button>
                     </>}
+                    {canArchiveItems && item.status === 'ACTIVE' && <Button type="button" variant="outline" size="sm" title="Archive item" onClick={() => setArchiveTarget(item)}><Archive className="mr-1.5 h-4 w-4 text-amber-700" />Archive</Button>}
+                    {isSystemAdmin && <Button type="button" variant="destructive" size="sm" title="Delete permanently" onClick={() => { setDeleteTarget(item); setConfirmationCode(''); }}><Trash2 className="mr-1.5 h-4 w-4" />Delete permanently</Button>}
                   </div>
                 </TableCell>
               </TableRow>
@@ -422,6 +449,7 @@ export default function InventoryPage() {
             <Detail label="Item Code" value={selected.code} />
             <Detail label="Category" value={selected.category} />
             <Detail label="Unit" value={selected.unit} />
+            <Detail label="Item Status" value={selected.status === 'ARCHIVED' ? 'Archived' : 'Active'} />
             <Detail label="Total Issuance" value={`${totalIssuance(selected.id)} ${selected.unit}`} />
             {stocks.filter(stock => stock.itemId === selected.id).flatMap(stock => [
               <Detail key={`${stock.id}-location`} label="Location" value={stock.locationName} />,
@@ -442,6 +470,23 @@ export default function InventoryPage() {
             <TablePagination page={historyPage} pageSize={5} total={historyTotal} onPageChange={setHistoryPage} />
           </section>
         </div>}
+      </DialogContent>
+    </Dialog>
+    <Dialog open={Boolean(archiveTarget)} onOpenChange={open => !open && !isItemMutationPending && setArchiveTarget(null)}>
+      <DialogContent>
+        <DialogHeader><DialogTitle>Archive inventory item?</DialogTitle><DialogDescription>{archiveTarget ? `${archiveTarget.code} — ${archiveTarget.name} will be hidden from new stock and request selections. Existing stock and history will remain.` : ''}</DialogDescription></DialogHeader>
+        <DialogFooter><Button type="button" variant="outline" onClick={() => setArchiveTarget(null)} disabled={isItemMutationPending}>Cancel</Button><Button type="button" className="bg-emerald-700 text-white hover:bg-emerald-800" onClick={() => void archiveItem()} disabled={isItemMutationPending}>{isItemMutationPending ? 'Archiving…' : 'Archive item'}</Button></DialogFooter>
+      </DialogContent>
+    </Dialog>
+    <Dialog open={Boolean(deleteTarget)} onOpenChange={open => { if (!open && !isItemMutationPending) { setDeleteTarget(null); setConfirmationCode(''); } }}>
+      <DialogContent>
+        <DialogHeader><DialogTitle className="text-red-700">Delete item permanently?</DialogTitle><DialogDescription className="space-y-2">
+          <span className="block font-semibold text-red-700">Use only for true mistakes or test data. This permanently removes stock and history and cannot be undone.</span>
+          <span className="block">Stock balances, movements, and related request links for this item will be removed. Items linked to receiving reports cannot be deleted.</span>
+          <span className="block">Type the Item Code <strong>{deleteTarget?.code}</strong> to confirm.</span>
+        </DialogDescription></DialogHeader>
+        <Input aria-label="Confirm item code" value={confirmationCode} onChange={event => setConfirmationCode(event.target.value)} placeholder={deleteTarget?.code || 'Item Code'} autoComplete="off" />
+        <DialogFooter><Button type="button" variant="outline" onClick={() => { setDeleteTarget(null); setConfirmationCode(''); }} disabled={isItemMutationPending}>Cancel</Button><Button type="button" variant="destructive" onClick={() => void permanentlyDeleteItem()} disabled={isItemMutationPending || confirmationCode !== deleteTarget?.code}>{isItemMutationPending ? 'Deleting…' : 'Delete permanently'}</Button></DialogFooter>
       </DialogContent>
     </Dialog>
   </div>;

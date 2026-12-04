@@ -486,7 +486,7 @@ export default function MRSPage() {
                                           <TableRow key={mrsItem.id}>
                                             <TableCell className="font-medium">
                                               <div>
-                                                <span className="font-bold block text-emerald-700">{itemCode}</span>
+                                                <span className="font-bold block text-emerald-700">{itemCode}{item?.status === 'ARCHIVED' && <Badge className="ml-2 border border-amber-200 bg-amber-50 text-amber-800">Archived</Badge>}</span>
                                                 <span className="text-neutral-700">{itemName}</span>
                                               </div>
                                             </TableCell>
