@@ -61,6 +61,7 @@ export default function InventoryPage() {
   const { user } = useAuth();
   const [items, setItems] = useState<Item[]>([]);
   const [stocks, setStocks] = useState<WarehouseStock[]>([]);
+  const [inventoryLoading, setInventoryLoading] = useState(true);
   const [stockLocations, setStockLocations] = useState<InventoryLocation[]>([]);
   const [issuanceTotals, setIssuanceTotals] = useState<Record<string, number>>({});
   const [query, setQuery] = useState('');
@@ -93,14 +94,40 @@ export default function InventoryPage() {
   const visibleLocation = restrictedLocation || location;
   const refresh = useCallback(async () => {
     if (!user?.id || !canViewInventory) return;
-    const [data, locationData] = await Promise.all([getInventoryData(user.id), getInventoryLocations(user.id)]);
-    setItems(data.items);
-    setStocks(data.stocks);
-    setIssuanceTotals(data.issuanceTotals);
-    setStockLocations(locationData);
+    setInventoryLoading(true);
+    try {
+      const [inventoryResult, locationsResult] = await Promise.allSettled([
+        getInventoryData(user.id),
+        getInventoryLocations(user.id),
+      ]);
+
+      if (inventoryResult.status === 'fulfilled') {
+        setItems(inventoryResult.value.items);
+        setStocks(inventoryResult.value.stocks);
+        setIssuanceTotals(inventoryResult.value.issuanceTotals);
+      } else {
+        toast({
+          title: 'Unable to load inventory data',
+          description: inventoryResult.reason instanceof Error ? inventoryResult.reason.message : 'Database operation failed.',
+          variant: 'destructive',
+        });
+      }
+
+      if (locationsResult.status === 'fulfilled') {
+        setStockLocations(locationsResult.value);
+      } else {
+        toast({
+          title: 'Unable to load stock locations',
+          description: locationsResult.reason instanceof Error ? locationsResult.reason.message : 'Database operation failed.',
+          variant: 'destructive',
+        });
+      }
+    } finally {
+      setInventoryLoading(false);
+    }
   }, [canViewInventory, user?.id]);
 
-  useEffect(() => { if (user?.id) void refresh(); }, [refresh, user?.id]);
+  useEffect(() => { if (user?.id) void refresh().catch(error => toast({ title: 'Unable to refresh inventory', description: error instanceof Error ? error.message : 'Database operation failed.', variant: 'destructive' })); }, [refresh, user?.id]);
 
   const reloadInventoryPage = useCallback(async () => {
     if (!user?.id || !canViewInventory) return;
@@ -322,8 +349,36 @@ export default function InventoryPage() {
 
   return <div className="space-y-6 pb-10">
     <div className="flex flex-col gap-4 md:flex-row md:items-end md:justify-between"><div><p className="text-sm font-semibold uppercase tracking-widest text-emerald-600">Warehouse control</p><h1 className="text-3xl font-bold tracking-tight text-neutral-900">Inventory Management</h1><p className="mt-1 text-sm text-neutral-500">Separate, auditable stock for Farm and Engineering warehouses.</p></div><div className="flex flex-wrap gap-3">{user && can(user.role, 'inventory:transfer', user.permissions) && <StockTransferDialog items={items} stocks={stocks} performedBy={user.name} userId={user.id} restrictedSource={restrictedLocation} onSuccess={refresh} />}{isAdmin && <><Button onClick={openAdd} className="bg-emerald-600 text-white hover:bg-emerald-700"><Plus className="mr-2 h-4 w-4" />Add New Stock Item</Button><Button variant="outline" onClick={() => { setBulkRows([{ ...emptyForm, locationId: defaultLocation?.id || '', subLocationId: defaultLocation?.subLocations[0]?.id || '' }]); setBulkOpen(true); }}>Bulk Add Stock Items</Button></>}</div></div>
-    <div className="grid gap-4 md:grid-cols-2"><MetricCard title="Total Items" value={totalItems.toLocaleString()} icon={Boxes} /><MetricCard title="Low Stocks" value={lowStocks.toString()} icon={BarChart3} danger={lowStocks > 0} /></div>
-    <div className="grid gap-4 xl:grid-cols-[1.5fr_1fr]"><Card><CardHeader><CardTitle className="flex items-center gap-2 text-base"><LineChartIcon className="h-4 w-4 text-emerald-600" />Top Items by Quantity</CardTitle></CardHeader><CardContent className="h-72"><ResponsiveContainer width="100%" height="100%"><LineChart data={topItems} margin={{ left: 8, right: 16, top: 8, bottom: 36 }}><CartesianGrid strokeDasharray="3 3" stroke="#e5e7eb" /><XAxis dataKey="name" angle={-25} textAnchor="end" height={60} tick={{ fontSize: 10 }} /><YAxis allowDecimals={false} tick={{ fontSize: 11 }} /><Tooltip /><Line type="monotone" dataKey="quantity" stroke="#059669" strokeWidth={3} dot={{ r: 4 }} /></LineChart></ResponsiveContainer></CardContent></Card><Card><CardHeader><CardTitle className="text-base">Units by Category</CardTitle></CardHeader><CardContent className="h-72"><ResponsiveContainer width="100%" height="100%"><PieChart><Pie data={categoryData} dataKey="value" nameKey="name" cx="50%" cy="50%" outerRadius={88} label>{categoryData.map((entry, index) => <Cell key={entry.name} fill={chartColors[index % chartColors.length]} />)}</Pie><Tooltip /></PieChart></ResponsiveContainer></CardContent></Card></div>
+    <div className="grid gap-4 md:grid-cols-2"><MetricCard title="Total Items" value={inventoryLoading ? '—' : totalItems.toLocaleString()} icon={Boxes} /><MetricCard title="Low Stocks" value={inventoryLoading ? '—' : lowStocks.toString()} icon={BarChart3} danger={!inventoryLoading && lowStocks > 0} /></div>
+    <div className="grid gap-4 xl:grid-cols-[1.5fr_1fr]">
+      <Card>
+        <CardHeader><CardTitle className="flex items-center gap-2 text-base"><LineChartIcon className="h-4 w-4 text-emerald-600" />Top Items by Quantity</CardTitle></CardHeader>
+        <CardContent className="h-72">
+          {inventoryLoading ? <div className="flex h-full items-center justify-center text-sm text-neutral-500">Loading stock data…</div> : topItems.length > 0 ? <ResponsiveContainer width="100%" height="100%">
+            <LineChart data={topItems} margin={{ left: 8, right: 16, top: 8, bottom: 36 }}>
+              <CartesianGrid strokeDasharray="3 3" stroke="#e5e7eb" />
+              <XAxis dataKey="name" angle={-25} textAnchor="end" height={60} tick={{ fontSize: 10 }} />
+              <YAxis allowDecimals={false} tick={{ fontSize: 11 }} />
+              <Tooltip />
+              <Line type="monotone" dataKey="quantity" stroke="#059669" strokeWidth={3} dot={{ r: 4 }} />
+            </LineChart>
+          </ResponsiveContainer> : <div className="flex h-full items-center justify-center text-sm text-neutral-500">No stock data available yet.</div>}
+        </CardContent>
+      </Card>
+      <Card>
+        <CardHeader><CardTitle className="text-base">Units by Category</CardTitle></CardHeader>
+        <CardContent className="h-72">
+          {inventoryLoading ? <div className="flex h-full items-center justify-center text-sm text-neutral-500">Loading category data…</div> : categoryData.length > 0 ? <ResponsiveContainer width="100%" height="100%">
+            <PieChart>
+              <Pie data={categoryData} dataKey="value" nameKey="name" cx="50%" cy="50%" outerRadius={88} label>
+                {categoryData.map((entry, index) => <Cell key={entry.name} fill={chartColors[index % chartColors.length]} />)}
+              </Pie>
+              <Tooltip />
+            </PieChart>
+          </ResponsiveContainer> : <div className="flex h-full items-center justify-center text-sm text-neutral-500">No category stock data available yet.</div>}
+        </CardContent>
+      </Card>
+    </div>
     <div className="flex flex-col gap-3 rounded-xl border bg-white p-4 shadow-sm md:flex-row"><div className="flex flex-1 items-center gap-2"><Search className="h-4 w-4 text-neutral-400" /><Input value={query} onChange={event => { setQuery(event.target.value); setListPage(1); }} placeholder="Search item code, name, or category" className="border-0 shadow-none focus-visible:ring-0" />{query && <Button type="button" variant="ghost" size="icon" aria-label="Clear item search" onClick={() => { setQuery(''); setListPage(1); }}><X className="h-4 w-4" /></Button>}</div><Select value={visibleLocation} onValueChange={value => { setLocation(value as Warehouse | 'ALL'); setListPage(1); }} disabled={Boolean(restrictedLocation)}><SelectTrigger className="w-full md:w-56"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="ALL">All Locations</SelectItem><SelectItem value="FARM">Farm Warehouse</SelectItem><SelectItem value="ENGINEERING">Engineering Warehouse</SelectItem></SelectContent></Select></div>
     <Card>
       <CardHeader className="flex flex-row items-center justify-between gap-3">
