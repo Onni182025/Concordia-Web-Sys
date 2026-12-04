@@ -4,7 +4,6 @@ import { prisma } from '@/src/lib/prisma';
 import { isSettingsAdministrator, warehouseForRole } from '@/lib/rbac';
 import { requireLocationsAccess, requirePermission } from '@/lib/rbac-server';
 import type { InventoryLocation, Warehouse } from '@/lib/erp-types';
-import { ensureDefaultLocations } from '@/lib/default-locations';
 
 const locationInclude = {
   subLocations: { orderBy: { name: 'asc' as const } },
@@ -28,7 +27,6 @@ function locationDto(value: {
 
 export async function getLocationSettings(userId: string) {
   const actor = await requireLocationsAccess(userId);
-  await prisma.$transaction(tx => ensureDefaultLocations(tx));
   const warehouse = isSettingsAdministrator(actor.role) ? undefined : warehouseForRole(actor.role) || undefined;
   const locations = await prisma.location.findMany({
     where: warehouse ? { warehouse } : undefined,
@@ -40,7 +38,6 @@ export async function getLocationSettings(userId: string) {
 
 export async function getInventoryLocations(userId: string) {
   const actor = await requirePermission(userId, 'inventory:view');
-  await prisma.$transaction(tx => ensureDefaultLocations(tx));
   const warehouse = warehouseForRole(actor.role) || undefined;
   const locations = await prisma.location.findMany({
     where: { isActive: true, ...(warehouse ? { warehouse } : {}) },
