@@ -19,10 +19,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(true);
 
   const refresh = useCallback(async () => {
-    const response = await fetch('/api/auth/session');
-    if (!response.ok) throw new Error('Unable to refresh your session.');
-    const data = await response.json();
-    setUser(data.user);
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 10_000);
+    try {
+      const response = await fetch('/api/auth/session', {
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      if (!response.ok) throw new Error('Unable to refresh your session.');
+      const data = await response.json();
+      setUser(data.user);
+    } finally {
+      window.clearTimeout(timeoutId);
+    }
   }, []);
 
   useEffect(() => {
